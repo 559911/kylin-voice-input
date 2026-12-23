@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pyo
+*.part
+*.deb
+*.rpm
+*.AppImage
+*.log
+.DS_Store
