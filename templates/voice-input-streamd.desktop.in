@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=离线语音输入实时字幕服务
+Comment=会话期间常驻，加载流式识别模型，用于按住说话时的灰字实时字幕
+Exec=__HOME__/.local/bin/voice-input-streamd
+Icon=audio-input-microphone
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3
