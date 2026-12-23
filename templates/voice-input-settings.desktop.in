@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=离线语音输入设置
+Name[en]=Offline Voice Input Settings
+Comment=设置离线语音输入的按住说话按键、快捷键与识别选项
+Exec=__HOME__/.local/bin/voice-input-settings
+Icon=preferences-system
+Terminal=false
+Categories=Utility;Settings;
+StartupNotify=false
