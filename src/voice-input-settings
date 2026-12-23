@@ -1,0 +1,835 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""离线语音输入设置窗口（GTK 3，系统原生外观，单实例）。"""
+
+import configparser
+import os
+import subprocess
+import sys
+import time
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gtk, Gdk, Gio, GLib  # noqa: E402
+
+HOME = os.path.expanduser('~')
+VOICE_INPUT = os.path.join(HOME, '.local', 'bin', 'voice-input')
+HOLDD = os.path.join(HOME, '.local', 'bin', 'voice-input-holdd')
+STREAMD = os.path.join(HOME, '.local', 'bin', 'voice-input-streamd')
+SETUP_SCRIPT = os.path.join(HOME, '.local', 'share', 'voice-input', 'setup-input-permission.sh')
+CONFIG_FILE = os.path.join(HOME, '.config', 'voice-input', 'config.ini')
+PKEXEC = '/usr/bin/pkexec' if os.path.exists('/usr/bin/pkexec') else 'pkexec'
+
+DEFAULTS = {
+    'hotkey': 'Ctrl+Alt+V',
+    'language': 'auto',
+    'num_threads': '4',
+    'use_itn': 'true',
+    'silence_timeout': '0.9',
+    'show_notifications': 'true',
+    'hold_enabled': 'true',
+    'hold_key': 'rightalt',
+    'hold_key_code': '100',
+    'hold_key_label': '右 Alt',
+    'overlay_enabled': 'true',
+    'final_pass': 'true',
+    'preload_model': 'true',
+}
+
+LANG_OPTIONS = [
+    ('自动识别（中 / 英 / 日 / 韩 / 粤）', 'auto'),
+    ('中文', 'zh'),
+    ('英文', 'en'),
+    ('日文', 'ja'),
+    ('韩文', 'ko'),
+    ('粤语', 'yue'),
+]
+
+DEFAULT_LABELS = {
+    'rightalt': (100, '右 Alt'),
+    'rightctrl': (97, '右 Ctrl'),
+}
+
+KEY_NAMES = {
+    1: 'Esc', 14: 'Backspace', 15: 'Tab', 28: 'Enter', 57: '空格', 58: 'CapsLock',
+    29: '左 Ctrl', 97: '右 Ctrl', 56: '左 Alt', 100: '右 Alt',
+    42: '左 Shift', 54: '右 Shift', 125: '左 Meta', 126: '右 Meta',
+    127: 'Menu', 110: 'Insert', 111: 'Delete', 102: 'Home', 107: 'End',
+    104: 'PageUp', 109: 'PageDown', 103: '上方向键', 108: '下方向键',
+    105: '左方向键', 106: '右方向键', 69: 'NumLock', 70: 'ScrollLock', 99: 'Print',
+    59: 'F1', 60: 'F2', 61: 'F3', 62: 'F4', 63: 'F5', 64: 'F6', 65: 'F7',
+    66: 'F8', 67: 'F9', 68: 'F10', 87: 'F11', 88: 'F12',
+    119: 'Pause', 183: 'F13', 184: 'F14', 185: 'F15', 186: 'F16', 187: 'F17',
+    188: 'F18', 189: 'F19', 190: 'F20', 191: 'F21', 192: 'F22', 193: 'F23', 194: 'F24',
+}
+
+CSS = b"""
+* {
+    font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", sans-serif;
+    font-size: 10.5pt;
+}
+window, .app-bg { background-color: #f4f6f9; }
+.card {
+    background-color: #ffffff;
+    border: 1px solid #e2e6ec;
+    border-radius: 10px;
+    padding: 11px 15px 12px 15px;
+}
+.title { font-size: 16pt; font-weight: 700; color: #17212b; }
+.subtitle { color: #6b7280; font-size: 9pt; }
+.section-title { font-size: 11pt; font-weight: 700; color: #17212b; }
+.hint { color: #6b7280; font-size: 9pt; }
+.value-ok { color: #16794a; font-weight: 600; }
+.value-warn { color: #b45309; font-weight: 600; }
+.value-off { color: #6b7280; }
+.bigkey {
+    font-size: 12pt;
+    font-weight: 700;
+    padding: 7px 22px;
+    min-width: 150px;
+    border-radius: 8px;
+}
+.bigkey.capturing { background-color: #fff4d6; border-color: #e0a800; color: #7a4d00; }
+.primary {
+    background-image: none;
+    background-color: #1f6feb;
+    border: 1px solid #1f6feb;
+    color: #ffffff;
+    border-radius: 7px;
+    padding: 7px 22px;
+    font-weight: 700;
+    text-shadow: none;
+    box-shadow: none;
+}
+.primary:hover { background-color: #1558c0; border-color: #1558c0; }
+.primary:active { background-color: #0f4699; }
+.secondary { padding: 7px 14px; border-radius: 7px; }
+.pill-ok { background-color: #e6f4ea; color: #16794a; border-radius: 999px; padding: 2px 10px; font-weight: 600; }
+.pill-warn { background-color: #fff4e0; color: #b45309; border-radius: 999px; padding: 2px 10px; font-weight: 600; }
+.pill-off { background-color: #eceff3; color: #6b7280; border-radius: 999px; padding: 2px 10px; font-weight: 600; }
+entry { min-height: 30px; }
+spinbutton { min-height: 30px; }
+combobox button { min-height: 30px; }
+"""
+
+
+def read_config():
+    cp = configparser.ConfigParser()
+    cp['voice'] = {k: str(v) for k, v in DEFAULTS.items()}
+    if os.path.exists(CONFIG_FILE):
+        try:
+            cp.read(CONFIG_FILE, encoding='utf-8')
+        except Exception:
+            pass
+    for k, v in DEFAULTS.items():
+        if not cp.has_option('voice', k):
+            cp.set('voice', k, str(v))
+    # 兼容旧版本的 hold_key=rightalt/rightctrl
+    v = cp['voice']
+    code = 0
+    try:
+        code = int(float(str(v.get('hold_key_code', '')).strip()))
+    except Exception:
+        pass
+    old = str(v.get('hold_key', '')).strip().lower()
+    if old in DEFAULT_LABELS and (code <= 0 or code > 0x2ff):
+        code, label = DEFAULT_LABELS[old]
+        v['hold_key_code'] = str(code)
+        v['hold_key_label'] = label
+    if code <= 0 or code > 0x2ff:
+        v['hold_key_code'] = '100'
+        v['hold_key_label'] = '右 Alt'
+    label = str(v.get('hold_key_label', '')).strip()
+    if not label:
+        v['hold_key_label'] = KEY_NAMES.get(int(v['hold_key_code']), '按键 %s' % v['hold_key_code'])
+    return cp
+
+
+def write_config(values):
+    cp = configparser.ConfigParser()
+    if os.path.exists(CONFIG_FILE):
+        try:
+            cp.read(CONFIG_FILE, encoding='utf-8')
+        except Exception:
+            pass
+    if not cp.has_section('voice'):
+        cp.add_section('voice')
+    for k, v in values.items():
+        cp.set('voice', k, str(v))
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    tmp = CONFIG_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        cp.write(f)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def cfg_bool(s, default=True):
+    try:
+        return str(s).strip().lower() in ('1', 'true', 'yes', 'on')
+    except Exception:
+        return default
+
+
+def holdd_status():
+    try:
+        out = subprocess.check_output([HOLDD, '--status'], timeout=3,
+                                      stderr=subprocess.DEVNULL).decode().strip()
+    except Exception:
+        return 'unknown', ''
+    parts = out.split(None, 2)
+    if out.startswith('running'):
+        return 'running', parts[2] if len(parts) > 2 else ''
+    if out in ('no_permission', 'disabled', 'stopped'):
+        return out, ''
+    return 'unknown', ''
+
+
+def streamd_status():
+    try:
+        out = subprocess.check_output([STREAMD, '--status'], timeout=3,
+                                      stderr=subprocess.DEVNULL).decode().strip()
+    except Exception:
+        return 'unknown'
+    parts = out.split(None, 1)
+    return parts[0] if parts else 'unknown'
+
+
+def friendly_key_label(event, code):
+    if code in KEY_NAMES:
+        return KEY_NAMES[code]
+    name = Gdk.keyval_name(event.keyval) if event.keyval else ''
+    if not name:
+        return '按键 %d' % code
+    if len(name) == 1:
+        return name.upper()
+    special = {
+        'space': '空格', 'Return': 'Enter', 'Escape': 'Esc', 'BackSpace': 'Backspace',
+        'Page_Up': 'PageUp', 'Page_Down': 'PageDown', 'Up': '上方向键', 'Down': '下方向键',
+        'Left': '左方向键', 'Right': '右方向键', 'ISO_Level3_Shift': 'AltGr',
+    }
+    if name in special:
+        return special[name]
+    return name.replace('_', ' ')
+
+
+def keyval_main_name(keyval):
+    name = Gdk.keyval_name(keyval) or ''
+    if not name:
+        return ''
+    low = name.lower()
+    simple = {
+        'space': 'Space', 'return': 'Return', 'tab': 'Tab', 'backspace': 'Backspace',
+        'delete': 'Delete', 'insert': 'Insert', 'home': 'Home', 'end': 'End',
+        'page_up': 'PgUp', 'page_down': 'PgDown', 'up': 'Up', 'down': 'Down',
+        'left': 'Left', 'right': 'Right', 'print': 'Print', 'pause': 'Pause', 'menu': 'Menu',
+    }
+    if low in simple:
+        return simple[low]
+    if len(name) == 1:
+        return name.upper() if name.isalpha() else name
+    if low.startswith('f') and low[1:].isdigit():
+        return low.upper()
+    return name[0].upper() + name[1:]
+
+
+def is_pure_modifier(name):
+    return bool(name) and name.startswith(('Shift_', 'Control_', 'Alt_', 'Meta_', 'Super_',
+                                           'Hyper_', 'ISO_Level3', 'ISO_Level5'))
+
+
+class SettingsApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='com.spic.voiceinput.settings',
+                         flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.window = None
+        self.capture_mode = None
+        self.hold_code = 100
+        self.hold_label = '右 Alt'
+
+    # ------------------------------------------------------------ 启动
+    def do_activate(self):
+        if self.window is not None:
+            self.window.present()
+            return
+        self.load_from_config()
+        self.build_ui()
+        self.window.show_all()
+        self.refresh_status()
+
+    def load_from_config(self):
+        cp = read_config()
+        cfg = cp['voice']
+        self.cfg = cfg
+        try:
+            code = int(float(str(cfg.get('hold_key_code', '100')).strip()))
+        except Exception:
+            code = 100
+        if code <= 0 or code > 0x2ff:
+            code = 100
+        self.hold_code = code
+        self.hold_label = str(cfg.get('hold_key_label', '')).strip() or KEY_NAMES.get(code, '按键 %d' % code)
+        self.hold_enabled = cfg_bool(cfg.get('hold_enabled', 'true'), True)
+        self.hotkey = str(cfg.get('hotkey', 'Ctrl+Alt+V')).strip() or 'Ctrl+Alt+V'
+        self.language = str(cfg.get('language', 'auto')).strip() or 'auto'
+        self.use_itn = cfg_bool(cfg.get('use_itn', 'true'), True)
+        self.notify = cfg_bool(cfg.get('show_notifications', 'true'), True)
+        self.overlay_enabled = cfg_bool(cfg.get('overlay_enabled', 'true'), True)
+        self.final_pass = cfg_bool(cfg.get('final_pass', 'true'), True)
+        self.preload_model = cfg_bool(cfg.get('preload_model', 'true'), True)
+        try:
+            self.silence = float(str(cfg.get('silence_timeout', '0.9')).strip())
+        except Exception:
+            self.silence = 0.9
+        self.silence = min(5.0, max(0.3, self.silence))
+        try:
+            self.threads = int(float(str(cfg.get('num_threads', '4')).strip()))
+        except Exception:
+            self.threads = 4
+        self.threads = min(12, max(1, self.threads))
+
+    # ------------------------------------------------------------ 界面
+    def build_ui(self):
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.window = Gtk.ApplicationWindow(application=self, title='离线语音输入设置')
+        self.window.set_default_size(760, 800)
+        self.window.set_position(Gtk.WindowPosition.CENTER)
+        self.window.set_icon_name('audio-input-microphone')
+        self.window.connect('key-press-event', self.on_key_press)
+        self.window.connect('delete-event', lambda *a: False)
+        self.window.set_border_width(0)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.get_style_context().add_class('app-bg')
+        self.window.add(outer)
+
+        # 顶栏
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        header.set_margin_start(18)
+        header.set_margin_end(18)
+        header.set_margin_top(12)
+        header.set_margin_bottom(4)
+        hleft = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t = Gtk.Label(label='离线语音输入设置', xalign=0)
+        t.get_style_context().add_class('title')
+        s = Gtk.Label(label='SenseVoice 离线识别 · 录音和文字只在本机处理，不联网', xalign=0)
+        s.get_style_context().add_class('subtitle')
+        hleft.pack_start(t, False, False, 0)
+        hleft.pack_start(s, False, False, 0)
+        header.pack_start(hleft, True, True, 0)
+        self.pill = Gtk.Label(label='')
+        self.pill.set_valign(Gtk.Align.CENTER)
+        self.pill.set_halign(Gtk.Align.END)
+        header.pack_end(self.pill, False, False, 0)
+        outer.pack_start(header, False, False, 0)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+        scrolled.set_hexpand(True)
+        scrolled.set_shadow_type(Gtk.ShadowType.NONE)
+        scrolled.set_overlay_scrolling(True)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        content.set_margin_start(18)
+        content.set_margin_end(18)
+        content.set_margin_top(4)
+        content.set_margin_bottom(8)
+        scrolled.add(content)
+        outer.pack_start(scrolled, True, True, 0)
+
+        # ---------- 卡片 1：按住说话 ----------
+        card1 = self.make_card(content)
+        title1 = Gtk.Label(label='按住说话', xalign=0)
+        title1.get_style_context().add_class('section-title')
+        card1.pack_start(title1, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.sw_hold = Gtk.Switch()
+        self.sw_hold.set_active(self.hold_enabled)
+        self.sw_hold.connect('notify::active', lambda *a: self.refresh_status())
+        lbl = Gtk.Label(label='启用「按住说话」：按住按键说话，松开即结束并识别', xalign=0)
+        lbl.set_line_wrap(True)
+        row.pack_start(self.sw_hold, False, False, 0)
+        row.pack_start(lbl, True, True, 0)
+        card1.pack_start(row, False, False, 0)
+
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbl2 = Gtk.Label(label='说话按键：', xalign=0)
+        self.btn_hold_key = Gtk.Button(label=self.hold_label)
+        self.btn_hold_key.get_style_context().add_class('bigkey')
+        self.btn_hold_key.set_tooltip_text('点击后按下你想用的任意按键；按 Esc 取消重新设置')
+        self.btn_hold_key.connect('clicked', lambda *a: self.start_capture('hold'))
+        self.lbl_hold_hint = Gtk.Label(label='点击右侧按钮，然后按下想用的任意按键（右 Alt、右 Ctrl、F9、CapsLock、Insert…）',
+                                      xalign=0)
+        self.lbl_hold_hint.get_style_context().add_class('hint')
+        self.lbl_hold_hint.set_line_wrap(True)
+        self.lbl_hold_hint.set_max_width_chars(46)
+        row2.pack_start(lbl2, False, False, 0)
+        row2.pack_start(self.btn_hold_key, False, False, 0)
+        row2.pack_start(self.lbl_hold_hint, True, True, 0)
+        card1.pack_start(row2, False, False, 0)
+
+        self.lbl_hold_status = Gtk.Label(label='', xalign=0)
+        self.lbl_hold_status.set_line_wrap(True)
+        card1.pack_start(self.lbl_hold_status, False, False, 0)
+
+        # ---------- 卡片 2：切换式快捷键 ----------
+        card2 = self.make_card(content)
+        title2 = Gtk.Label(label='切换式快捷键（备用）', xalign=0)
+        title2.get_style_context().add_class('section-title')
+        card2.pack_start(title2, False, False, 0)
+
+        row3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        lbl3 = Gtk.Label(label='组合键：', xalign=0)
+        self.entry_hotkey = Gtk.Entry()
+        self.entry_hotkey.set_width_chars(22)
+        self.entry_hotkey.set_text(self.hotkey)
+        self.btn_hotkey_cap = Gtk.Button(label='录制按键')
+        self.btn_hotkey_cap.get_style_context().add_class('secondary')
+        self.btn_hotkey_cap.connect('clicked', lambda *a: self.start_capture('hotkey'))
+        hint3 = Gtk.Label(label='像 Ctrl+Alt+V 这样；点“录制按键”后直接按组合键', xalign=0)
+        hint3.get_style_context().add_class('hint')
+        row3.pack_start(lbl3, False, False, 0)
+        row3.pack_start(self.entry_hotkey, False, False, 0)
+        row3.pack_start(self.btn_hotkey_cap, False, False, 0)
+        row3.pack_start(hint3, True, True, 0)
+        card2.pack_start(row3, False, False, 0)
+
+        self.lbl_capture_hint = Gtk.Label(label='', xalign=0)
+        self.lbl_capture_hint.get_style_context().add_class('hint')
+        card2.pack_start(self.lbl_capture_hint, False, False, 0)
+
+        # ---------- 卡片 3：识别选项 ----------
+        card3 = self.make_card(content)
+        title3 = Gtk.Label(label='识别选项', xalign=0)
+        title3.get_style_context().add_class('section-title')
+        card3.pack_start(title3, False, False, 0)
+
+        grid = Gtk.Grid()
+        grid.set_row_spacing(10)
+        grid.set_column_spacing(14)
+        grid.set_hexpand(True)
+        r = 0
+
+        grid.attach(self.mk_label('识别语言'), 0, r, 1, 1)
+        self.cmb_lang = Gtk.ComboBoxText()
+        self.lang_values = [c for _l, c in LANG_OPTIONS]
+        for label, code in LANG_OPTIONS:
+            self.cmb_lang.append(code, label)
+        self.cmb_lang.set_active_id(self.language if self.language in self.lang_values else 'auto')
+        self.cmb_lang.set_hexpand(False)
+        grid.attach(self.cmb_lang, 1, r, 2, 1)
+        r += 1
+
+        grid.attach(self.mk_label('数字、日期等规整'), 0, r, 1, 1)
+        self.sw_itn = Gtk.Switch()
+        self.sw_itn.set_active(self.use_itn)
+        self.sw_itn.set_halign(Gtk.Align.START)
+        grid.attach(self.sw_itn, 1, r, 1, 1)
+        grid.attach(self.mk_hint('例如“九点”识别为“9点”'), 2, r, 1, 1)
+        r += 1
+
+        grid.attach(self.mk_label('显示气泡提示'), 0, r, 1, 1)
+        self.sw_notify = Gtk.Switch()
+        self.sw_notify.set_active(self.notify)
+        self.sw_notify.set_halign(Gtk.Align.START)
+        grid.attach(self.sw_notify, 1, r, 1, 1)
+        grid.attach(self.mk_hint('开始听、识别完成时显示通知气泡'), 2, r, 1, 1)
+        r += 1
+
+        grid.attach(self.mk_label('切换式：停顿自动结束'), 0, r, 1, 1)
+        self.sp_silence = Gtk.SpinButton.new_with_range(0.3, 5.0, 0.1)
+        self.sp_silence.set_digits(1)
+        self.sp_silence.set_value(self.silence)
+        self.sp_silence.set_halign(Gtk.Align.START)
+        grid.attach(self.sp_silence, 1, r, 1, 1)
+        grid.attach(self.mk_hint('秒（按住说话不看此项，以松开按键为准）'), 2, r, 1, 1)
+        r += 1
+
+        grid.attach(self.mk_label('识别线程数'), 0, r, 1, 1)
+        self.sp_threads = Gtk.SpinButton.new_with_range(1, 12, 1)
+        self.sp_threads.set_digits(0)
+        self.sp_threads.set_value(self.threads)
+        self.sp_threads.set_halign(Gtk.Align.START)
+        grid.attach(self.sp_threads, 1, r, 1, 1)
+        grid.attach(self.mk_hint('越大越快，占用 CPU 越多（本机 12 核，默认 4）'), 2, r, 1, 1)
+        r += 1
+
+        grid.attach(self.mk_label('实时字幕（灰字→白字）'), 0, r, 1, 1)
+        self.sw_overlay = Gtk.Switch()
+        self.sw_overlay.set_active(self.overlay_enabled)
+        self.sw_overlay.set_halign(Gtk.Align.START)
+        self.sw_overlay.connect('notify::active', lambda *a: (self.refresh_status(), self.ensure_stream_status_timer()))
+        grid.attach(self.sw_overlay, 1, r, 1, 1)
+        grid.attach(self.mk_hint('说话时在屏幕底部显示：未定稿灰字、定稿白字（需常驻流式服务，约 130 MB 内存）'), 2, r, 1, 1)
+        r += 1
+
+        grid.attach(self.mk_label('高精度二次定稿'), 0, r, 1, 1)
+        self.sw_final = Gtk.Switch()
+        self.sw_final.set_active(self.final_pass)
+        self.sw_final.set_halign(Gtk.Align.START)
+        grid.attach(self.sw_final, 1, r, 1, 1)
+        grid.attach(self.mk_hint('松开后再用 SenseVoice 定稿，更准、带标点；说话时临时占约 400~500 MB，完成即释放'), 2, r, 1, 1)
+        r += 1
+
+        grid.attach(self.mk_label('提前加载定稿模型'), 0, r, 1, 1)
+        self.sw_preload = Gtk.Switch()
+        self.sw_preload.set_active(self.preload_model)
+        self.sw_preload.set_halign(Gtk.Align.START)
+        grid.attach(self.sw_preload, 1, r, 1, 1)
+        grid.attach(self.mk_hint('按下即后台加载 SenseVoice，消除短句松开后的模型加载等待；关闭可减少误触开销'), 2, r, 1, 1)
+        card3.pack_start(grid, False, False, 0)
+
+        self.lbl_stream_status = Gtk.Label(label='', xalign=0)
+        self.lbl_stream_status.get_style_context().add_class('hint')
+        card3.pack_start(self.lbl_stream_status, False, False, 0)
+
+        foot = Gtk.Label(label='常驻内存约 10 MB（按键监听）+ 130 MB（实时字幕）；关闭“实时字幕”可省下 130 MB。音频、文字均不出本机。',
+                         xalign=0)
+        foot.get_style_context().add_class('hint')
+        foot.set_line_wrap(True)
+        card3.pack_start(foot, False, False, 2)
+
+        # 底部按钮栏
+        bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        bottom.set_margin_start(18)
+        bottom.set_margin_end(18)
+        bottom.set_margin_top(6)
+        bottom.set_margin_bottom(12)
+        self.lbl_msg = Gtk.Label(label='', xalign=0)
+        self.lbl_msg.get_style_context().add_class('hint')
+        bottom.pack_start(self.lbl_msg, True, True, 0)
+        btn_default = Gtk.Button(label='恢复默认')
+        btn_default.get_style_context().add_class('secondary')
+        btn_default.connect('clicked', self.on_restore_defaults)
+        btn_close = Gtk.Button(label='关闭')
+        btn_close.get_style_context().add_class('secondary')
+        btn_close.connect('clicked', lambda *a: self.window.close())
+        self.btn_save = Gtk.Button(label='保存并应用')
+        self.btn_save.get_style_context().add_class('primary')
+        self.btn_save.connect('clicked', self.on_save)
+        bottom.pack_end(self.btn_save, False, False, 0)
+        bottom.pack_end(btn_close, False, False, 0)
+        bottom.pack_end(btn_default, False, False, 0)
+        outer.pack_end(bottom, False, False, 0)
+
+    def make_card(self, parent):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        card.get_style_context().add_class('card')
+        parent.pack_start(card, False, False, 0)
+        return card
+
+    def mk_label(self, text):
+        lbl = Gtk.Label(label=text, xalign=0)
+        return lbl
+
+    def mk_hint(self, text):
+        lbl = Gtk.Label(label=text, xalign=0)
+        lbl.get_style_context().add_class('hint')
+        lbl.set_line_wrap(True)
+        lbl.set_max_width_chars(40)
+        lbl.set_hexpand(True)
+        return lbl
+
+    # ------------------------------------------------------------ 状态
+    def refresh_status(self):
+        enabled = self.sw_hold.get_active() if hasattr(self, 'sw_hold') else self.hold_enabled
+        if not enabled:
+            self.set_status_pill('按住说话已关闭', 'off')
+            self.lbl_hold_status.set_markup('<span foreground="#6b7280">当前仅在切换式快捷键下工作。</span>')
+        else:
+            st, label = holdd_status()
+            if st == 'running':
+                lab = label or self.hold_label
+                self.set_status_pill('● 按住说话运行中', 'ok')
+                self.lbl_hold_status.set_markup(
+                    '<span foreground="#16794a" font_weight="bold">● 服务运行中</span>'
+                    '<span foreground="#6b7280"> — 按住“%s”说话，松开即结束并输入到当前光标处</span>' % GLib.markup_escape_text(lab))
+            elif st == 'no_permission':
+                self.set_status_pill('● 尚未授权', 'warn')
+                self.lbl_hold_status.set_markup(
+                    '<span foreground="#b45309">● 尚未授权读取键盘：点击“保存并应用”，按提示输入一次登录密码即可。</span>')
+            elif st == 'disabled':
+                self.set_status_pill('● 未启用', 'warn')
+                self.lbl_hold_status.set_markup(
+                    '<span foreground="#b45309">● 按住说话服务尚未启用：点击“保存并应用”即可。</span>')
+            else:
+                self.set_status_pill('● 未运行', 'warn')
+                self.lbl_hold_status.set_markup(
+                    '<span foreground="#b45309">● 按住说话服务未运行：点击“保存并应用”启动。</span>')
+        self.refresh_stream_status()
+
+    def refresh_stream_status(self):
+        if not hasattr(self, 'lbl_stream_status'):
+            return
+        if not self.sw_overlay.get_active():
+            self.lbl_stream_status.set_markup(
+                '<span foreground="#6b7280">● 实时字幕：已关闭（说话时不显示浮窗，只在定稿后一次性输入）</span>')
+            return
+        st = streamd_status()
+        if st == 'running':
+            self.lbl_stream_status.set_markup(
+                '<span foreground="#16794a">● 实时字幕服务：运行中（常驻约 130 MB）</span>')
+        elif st == 'loading':
+            self.lbl_stream_status.set_markup(
+                '<span foreground="#b45309">● 实时字幕服务：正在加载模型（约 3 秒）…</span>')
+        elif st == 'disabled':
+            self.lbl_stream_status.set_markup(
+                '<span foreground="#b45309">● 实时字幕服务：未启用，点击“保存并应用”后启动</span>')
+        else:
+            self.lbl_stream_status.set_markup(
+                '<span foreground="#b45309">● 实时字幕服务：未运行，点击“保存并应用”后启动</span>')
+
+    def ensure_stream_status_timer(self):
+        if getattr(self, '_stream_timer', None):
+            return
+
+        def tick():
+            self._stream_timer = None
+            self.refresh_stream_status()
+            if self.sw_overlay.get_active() and streamd_status() == 'loading':
+                self.ensure_stream_status_timer()
+            return False
+
+        self._stream_timer = GLib.timeout_add(900, tick)
+
+    def set_status_pill(self, text, kind):
+        ctx = self.pill.get_style_context()
+        for c in ('pill-ok', 'pill-warn', 'pill-off'):
+            ctx.remove_class(c)
+        ctx.add_class({'ok': 'pill-ok', 'warn': 'pill-warn', 'off': 'pill-off'}.get(kind, 'pill-off'))
+        self.pill.set_text(text)
+
+    # ------------------------------------------------------------ 按键捕获
+    def start_capture(self, mode):
+        if mode == 'hold' and not self.btn_hold_key.is_sensitive():
+            return
+        self.capture_mode = mode
+        # 取消控件焦点，让按键事件直接送到窗口，避免空格/回车误触发按钮
+        try:
+            self.window.set_focus(None)
+        except Exception:
+            pass
+        if mode == 'hold':
+            self.btn_hold_key.set_label('请按下要用的按键…')
+            self.btn_hold_key.get_style_context().add_class('capturing')
+            self.lbl_hold_hint.set_text('请直接按下你想用的那个键（按 Esc 取消）')
+        else:
+            self.btn_hotkey_cap.set_label('请按组合键…')
+            self.lbl_capture_hint.set_text('请按下组合键（至少一个修饰键 Ctrl/Alt/Shift/Meta + 一个主键；按 Esc 取消）')
+
+    def cancel_capture(self):
+        self.capture_mode = None
+        self.btn_hold_key.set_label(self.hold_label)
+        self.btn_hold_key.get_style_context().remove_class('capturing')
+        self.btn_hotkey_cap.set_label('录制按键')
+        self.lbl_hold_hint.set_text('点击右侧按钮，然后按下想用的任意按键（右 Alt、右 Ctrl、F9、CapsLock、Insert…）')
+        self.lbl_capture_hint.set_text('')
+
+    def on_key_press(self, widget, event):
+        if not self.capture_mode:
+            return False
+        name = Gdk.keyval_name(event.keyval) if event.keyval else ''
+        if event.keyval == Gdk.KEY_Escape:
+            self.cancel_capture()
+            self.lbl_capture_hint.set_text('已取消按键设置')
+            return True
+        if self.capture_mode == 'hold':
+            hw = event.hardware_keycode or 0
+            code = hw - 8
+            if code <= 0 or code > 0x2ff:
+                self.lbl_hold_hint.set_text('这个按键无法识别，请换一个键试试')
+                return True
+            label = friendly_key_label(event, code)
+            self.hold_code = code
+            self.hold_label = label
+            self.capture_mode = None
+            self.btn_hold_key.set_label(label)
+            self.btn_hold_key.get_style_context().remove_class('capturing')
+            self.lbl_hold_hint.set_text('已选择“%s”。按住它说话、松开即结束（保存并应用后生效）' % label)
+            self.lbl_msg.set_text('')
+            return True
+        # 切换式快捷键
+        if is_pure_modifier(name):
+            return True
+        state = event.state
+        mods = []
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            mods.append('Ctrl')
+        if state & Gdk.ModifierType.MOD1_MASK:
+            mods.append('Alt')
+        if state & Gdk.ModifierType.SHIFT_MASK:
+            mods.append('Shift')
+        if state & Gdk.ModifierType.SUPER_MASK:
+            mods.append('Meta')
+        if not mods:
+            self.lbl_capture_hint.set_text('需要至少一个修饰键：请按住 Ctrl / Alt / Shift / Meta 再按主键（Esc 取消）')
+            return True
+        main = keyval_main_name(event.keyval)
+        if not main:
+            return True
+        combo = '+'.join(mods + [main])
+        self.entry_hotkey.set_text(combo)
+        self.capture_mode = None
+        self.btn_hotkey_cap.set_label('录制按键')
+        self.lbl_capture_hint.set_text('已录制快捷键：%s（保存并应用后生效）' % combo)
+        self.lbl_msg.set_text('')
+        return True
+
+    # ------------------------------------------------------------ 按钮
+    def on_restore_defaults(self):
+        self.sw_hold.set_active(True)
+        self.hold_code = 100
+        self.hold_label = '右 Alt'
+        self.btn_hold_key.set_label('右 Alt')
+        self.btn_hold_key.get_style_context().remove_class('capturing')
+        self.entry_hotkey.set_text('Ctrl+Alt+V')
+        self.cmb_lang.set_active_id('auto')
+        self.sw_itn.set_active(True)
+        self.sw_notify.set_active(True)
+        self.sp_silence.set_value(0.9)
+        self.sp_threads.set_value(4)
+        self.sw_overlay.set_active(True)
+        self.sw_final.set_active(True)
+        self.sw_preload.set_active(True)
+        self.capture_mode = None
+        self.btn_hotkey_cap.set_label('录制按键')
+        self.lbl_hold_hint.set_text('已恢复默认值（右 Alt），点击“保存并应用”后生效')
+        self.lbl_capture_hint.set_text('')
+        self.lbl_msg.set_text('已恢复默认值，尚未保存')
+        self.refresh_status()
+
+    def msg(self, kind, text, secondary=''):
+        dlg = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=kind,
+                                buttons=Gtk.ButtonsType.OK)
+        dlg.set_title('离线语音输入')
+        dlg.set_property('text', text)
+        if secondary:
+            dlg.format_secondary_text(secondary)
+        dlg.run()
+        dlg.destroy()
+
+    def on_save(self, *args):
+        try:
+            self._save()
+        except Exception as e:
+            self.msg(Gtk.MessageType.ERROR, '保存失败', str(e))
+
+    def _save(self):
+        # 快捷键（先校验并注册）
+        hotkey = (self.entry_hotkey.get_text() or '').strip()
+        try:
+            r = subprocess.run([VOICE_INPUT, 'hotkey', hotkey], capture_output=True, text=True, timeout=15)
+        except Exception as e:
+            self.msg(Gtk.MessageType.ERROR, '设置快捷键失败', str(e))
+            return
+        if r.returncode != 0:
+            self.msg(Gtk.MessageType.ERROR, '快捷键无效', (r.stdout + r.stderr).strip() or '请检查组合键格式')
+            return
+
+        hold_enabled = bool(self.sw_hold.get_active())
+        code = int(self.hold_code)
+        label = self.hold_label
+        lang = self.cmb_lang.get_active_id() or 'auto'
+        silence = round(float(self.sp_silence.get_value()), 1)
+        threads = int(self.sp_threads.get_value())
+        overlay_enabled = bool(self.sw_overlay.get_active())
+        final_pass = bool(self.sw_final.get_active())
+        preload_model = bool(self.sw_preload.get_active())
+        values = {
+            'hold_enabled': 'true' if hold_enabled else 'false',
+            'hold_key_code': str(code),
+            'hold_key_label': label,
+            'hold_key': ('rightalt' if code == 100 else 'rightctrl' if code == 97 else 'custom'),
+            'language': lang,
+            'use_itn': 'true' if self.sw_itn.get_active() else 'false',
+            'show_notifications': 'true' if self.sw_notify.get_active() else 'false',
+            'silence_timeout': '%.1f' % silence,
+            'num_threads': str(threads),
+            'overlay_enabled': 'true' if overlay_enabled else 'false',
+            'final_pass': 'true' if final_pass else 'false',
+            'preload_model': 'true' if preload_model else 'false',
+        }
+        write_config(values)
+        self.lbl_msg.set_text('已保存')
+
+        # 实时字幕服务：开启则后台启动（加载约 3 秒），关闭则停止并释放内存
+        try:
+            if overlay_enabled:
+                subprocess.run([STREAMD, '--restart'], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5)
+            else:
+                subprocess.run([STREAMD, '--stop'], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+        self.ensure_stream_status_timer()
+
+        if not hold_enabled:
+            try:
+                subprocess.run([HOLDD, '--stop'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except Exception:
+                pass
+            self.refresh_status()
+            self.msg(Gtk.MessageType.INFO, '已保存并应用',
+                     '按住说话已关闭；切换式快捷键 %s 仍可使用。' % hotkey)
+            return
+
+        # 启动服务
+        try:
+            subprocess.run([HOLDD, '--restart'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+        time.sleep(0.5)
+        st, _label = holdd_status()
+
+        if st == 'no_permission':
+            if not os.path.exists(SETUP_SCRIPT):
+                self.msg(Gtk.MessageType.ERROR, '缺少授权脚本', SETUP_SCRIPT)
+                self.refresh_status()
+                return
+            self.msg(Gtk.MessageType.INFO, '需要一次授权',
+                     '首次启用「按住说话」需要读取键盘事件（只监听你选择的按键，不拦截按键）。\n\n'
+                     '接下来会弹出系统授权窗口，请输入当前登录密码；授权只需一次。')
+            try:
+                r = subprocess.run([PKEXEC, '/bin/sh', SETUP_SCRIPT], capture_output=True, text=True, timeout=180)
+            except subprocess.TimeoutExpired:
+                self.msg(Gtk.MessageType.WARNING, '授权超时', '未完成授权，可再次点击“保存并应用”重试。')
+                self.refresh_status()
+                return
+            if r.returncode != 0:
+                err = (r.stderr or '').strip().splitlines()
+                self.msg(Gtk.MessageType.WARNING, '未完成授权',
+                         '按住说话暂不可用，可稍后再次点击“保存并应用”重试。' + ('\n' + err[-1] if err else ''))
+                self.refresh_status()
+                return
+            try:
+                subprocess.run([HOLDD, '--restart'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except Exception:
+                pass
+            time.sleep(0.6)
+            st, _label = holdd_status()
+
+        self.refresh_status()
+        if st == 'running':
+            extra = ''
+            if overlay_enabled:
+                extra = '\n实时字幕服务正在启动（约 3 秒后可用）。'
+            self.msg(Gtk.MessageType.INFO, '已保存并生效',
+                     '现在按住“%s”说话，松开就会结束并输入到当前光标处。\n切换式快捷键：%s%s' % (label, hotkey, extra))
+        else:
+            self.msg(Gtk.MessageType.WARNING, '设置已保存，但服务未运行',
+                     '按住说话服务状态：%s。可再次点击“保存并应用”重试。' % st)
+
+
+def main():
+    app = SettingsApp()
+    return app.run(sys.argv)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
