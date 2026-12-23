@@ -1,0 +1,25 @@
+#!/bin/sh
+# 离线语音输入：允许当前桌面用户读取键盘事件设备（用于「按住自定义按键说话」）。
+# 由「离线语音输入设置」通过 pkexec 以管理员权限执行一次即可；可随时删除规则回滚。
+set -e
+RULE=/etc/udev/rules.d/70-voice-input-events.rules
+cat > "$RULE" <<'EOF'
+# 离线语音输入（voice-input-holdd）：允许桌面用户 __USER__ 读取键盘事件设备
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", OWNER="__USER__", MODE="0600"
+EOF
+
+UDEVADM=/usr/bin/udevadm
+[ -x "$UDEVADM" ] || UDEVADM=/sbin/udevadm
+"$UDEVADM" control --reload-rules
+"$UDEVADM" trigger --subsystem-match=input --action=change || true
+sleep 0.6
+
+# 立即生效，避免个别设备没有及时重新应用规则
+for f in /dev/input/event*; do
+    [ -e "$f" ] || continue
+    if "$UDEVADM" info "$f" 2>/dev/null | grep -q 'E: ID_INPUT_KEYBOARD=1'; then
+        chown __USER__ "$f" 2>/dev/null || true
+        chmod 600 "$f" 2>/dev/null || true
+    fi
+done
+exit 0
