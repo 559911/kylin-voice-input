@@ -1,0 +1,1123 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""离线全局语音输入（Kylin V10 SP1 / UKUI Wayland）。
+
+- 按住自定义按键说话（松开结束），或用切换式快捷键；
+- 说话时可选屏幕底部实时字幕（sherpa-onnx 流式模型出灰字）；
+- 松开后用 SenseVoice 高精度定稿（白字），经剪贴板 + KWin fake input 粘贴到当前窗口，
+  粘贴完成后恢复原剪贴板；
+- 音频与文字全程本机处理，不联网。
+"""
+
+import base64
+import configparser
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+APP_NAME = '离线语音输入'
+HOME = os.path.expanduser('~')
+DATA_DIR = os.path.join(HOME, '.local', 'share', 'voice-input')
+MODEL_DIR = os.path.join(DATA_DIR, 'models', 'sense-voice')
+MODEL_FILE = os.path.join(MODEL_DIR, 'model.int8.onnx')
+TOKENS_FILE = os.path.join(MODEL_DIR, 'tokens.txt')
+VAD_MODEL = os.path.join(DATA_DIR, 'models', 'vad', 'silero_vad.onnx')
+CONFIG_DIR = os.path.join(HOME, '.config', 'voice-input')
+CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.ini')
+LOG_FILE = os.path.join(DATA_DIR, 'voice-input.log')
+RUNTIME_DIR = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'voice-input')
+LOCK_FILE = os.path.join(RUNTIME_DIR, 'recording.pid')
+STREAM_SOCK = os.path.join(RUNTIME_DIR, 'stream.sock')
+OVERLAY = os.path.join(HOME, '.local', 'bin', 'voice-input-overlay')
+STREAMD = os.path.join(HOME, '.local', 'bin', 'voice-input-streamd')
+DESKTOP_FILE = os.path.join(HOME, '.local', 'share', 'applications', 'voice-input.desktop')
+SHORTCUT_NAME = '离线语音输入'
+KEYBINDING_SCHEMA = 'org.ukui.control-center.keybinding'
+KEYBINDING_PATH = '/org/ukui/desktop/keybindings/custom1/'
+KGLOBAL_RC = os.path.join(HOME, '.config', 'kglobalshortcutsrc')
+XDOTOOL = shutil.which('xdotool') or '/usr/bin/xdotool'
+WL_COPY = shutil.which('wl-copy') or os.path.join(HOME, '.local', 'bin', 'wl-copy')
+WL_PASTE = shutil.which('wl-paste') or os.path.join(HOME, '.local', 'bin', 'wl-paste')
+PARECORD = shutil.which('parecord') or '/usr/bin/parecord'
+NOTIFY_SEND = shutil.which('notify-send') or '/usr/bin/notify-send'
+
+# 由桌面快捷键（ukui-settings-daemon）拉起时，个别会话变量可能缺失，做个兜底
+if not os.environ.get('DISPLAY'):
+    os.environ['DISPLAY'] = ':0'
+if not os.environ.get('WAYLAND_DISPLAY'):
+    _xdg = os.environ.get('XDG_RUNTIME_DIR') or ('/run/user/%d' % os.getuid())
+    if os.path.exists(os.path.join(_xdg, 'wayland-0')):
+        os.environ['WAYLAND_DISPLAY'] = 'wayland-0'
+
+DEFAULTS = {
+    'hotkey': 'Ctrl+Alt+V',
+    'language': 'auto',
+    'num_threads': '4',
+    'use_itn': 'true',
+    'no_speech_timeout': '8',
+    'silence_timeout': '0.9',
+    'max_seconds': '60',
+    'vad_threshold': '0.5',
+    'show_notifications': 'true',
+    'mic_device': '',
+    'hold_enabled': 'true',
+    'hold_key': 'rightalt',
+    'hold_key_code': '100',
+    'hold_key_label': '',
+    'overlay_enabled': 'true',
+    'final_pass': 'true',
+    'preload_model': 'true',
+    'stream_threads': '2',
+}
+
+HOLD_KEY_LABELS = {
+    'rightalt': '右 Alt',
+    'rightctrl': '右 Ctrl',
+}
+
+STOP_REQUESTED = False
+
+
+def _on_sigusr1(signum, frame):
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+
+
+# ---------------------------------------------------------------- 基础工具
+
+def log(msg):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        try:
+            if os.path.getsize(LOG_FILE) > 256 * 1024:
+                if os.path.exists(LOG_FILE + '.1'):
+                    os.replace(LOG_FILE + '.1', LOG_FILE + '.2')
+                os.replace(LOG_FILE, LOG_FILE + '.1')
+        except OSError:
+            pass
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), msg))
+    except Exception:
+        pass
+
+
+def load_config():
+    cp = configparser.ConfigParser()
+    cp['voice'] = DEFAULTS.copy()
+    if os.path.exists(CONFIG_FILE):
+        try:
+            cp.read(CONFIG_FILE, encoding='utf-8')
+        except Exception:
+            pass
+    for k, v in DEFAULTS.items():
+        if not cp.has_option('voice', k):
+            cp.set('voice', k, v)
+    return cp['voice']
+
+
+def save_config_value(key, value):
+    cp = configparser.ConfigParser()
+    if os.path.exists(CONFIG_FILE):
+        try:
+            cp.read(CONFIG_FILE, encoding='utf-8')
+        except Exception:
+            pass
+    if not cp.has_section('voice'):
+        cp.add_section('voice')
+    cp.set('voice', key, str(value))
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        cp.write(f)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def cfg_int(cfg, key, default):
+    try:
+        return int(float(cfg.get(key, default)))
+    except Exception:
+        return default
+
+
+def cfg_float(cfg, key, default):
+    try:
+        return float(cfg.get(key, default))
+    except Exception:
+        return default
+
+
+def cfg_bool(cfg, key, default=True):
+    try:
+        return str(cfg.get(key, 'true' if default else 'false')).strip().lower() in ('1', 'true', 'yes', 'on')
+    except Exception:
+        return default
+
+
+def notify(title, body='', timeout=1800, quiet=False):
+    if quiet:
+        return
+    exe = NOTIFY_SEND if os.path.exists(NOTIFY_SEND) else shutil.which('notify-send')
+    if not exe:
+        return
+    cmd = [exe, '-a', APP_NAME, '-i', 'audio-input-microphone', '-t', str(timeout), title]
+    if body:
+        cmd.append(body)
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 快捷键管理
+
+MOD_MAP = {
+    'ctrl': 'Ctrl', 'control': 'Ctrl', 'alt': 'Alt', 'shift': 'Shift',
+    'meta': 'Meta', 'win': 'Meta', 'super': 'Meta', 'cmd': 'Meta', 'command': 'Meta',
+    'option': 'Alt',
+}
+KEY_MAP = {
+    'space': 'Space', '空格': 'Space', 'tab': 'Tab', 'enter': 'Return', 'return': 'Return',
+    'esc': 'Esc', 'escape': 'Esc', 'backspace': 'Backspace', 'delete': 'Delete', 'del': 'Delete',
+    'insert': 'Insert', 'home': 'Home', 'end': 'End', 'pgup': 'PgUp', 'pageup': 'PgUp',
+    'pgdown': 'PgDown', 'pagedown': 'PgDown', 'up': 'Up', 'down': 'Down', 'left': 'Left',
+    'right': 'Right', 'print': 'Print', 'pause': 'Pause', 'menu': 'Menu',
+}
+
+
+def normalize_key(p):
+    low = p.lower()
+    if low in KEY_MAP:
+        return KEY_MAP[low]
+    if re.match(r'^f([1-9]|1[0-2])$', low):
+        return low.upper()
+    if len(p) == 1:
+        return p.upper() if p.isalpha() else p
+    if re.match(r'^[A-Za-z][A-Za-z0-9]*$', p):
+        return p[0].upper() + p[1:]
+    raise ValueError('无法识别主键：%s' % p)
+
+
+def normalize_hotkey(s):
+    s = (s or '').strip()
+    if not s:
+        raise ValueError('快捷键不能为空')
+    if '<' in s:
+        mods = re.findall(r'<([^<>]+)>', s)
+        rest = re.sub(r'<[^<>]+>', '', s).strip()
+        parts = mods + ([rest] if rest else [])
+    else:
+        parts = [p.strip() for p in s.split('+') if p.strip()]
+    mods = []
+    key = None
+    for p in parts:
+        low = p.lower()
+        if low in MOD_MAP:
+            m = MOD_MAP[low]
+            if m not in mods:
+                mods.append(m)
+        else:
+            if key is not None:
+                raise ValueError('只能包含一个主键：%s' % s)
+            key = normalize_key(p)
+    if key is None:
+        raise ValueError('缺少主键，例如 Ctrl+Alt+V')
+    if not mods:
+        raise ValueError('至少需要一个修饰键（Ctrl/Alt/Shift/Meta）')
+    order = ['Ctrl', 'Alt', 'Shift', 'Meta']
+    mods = [m for m in order if m in mods]
+    return '+'.join(mods + [key])
+
+
+def read_shortcut_from_rc(name):
+    try:
+        with open(KGLOBAL_RC, 'r', encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines()
+    except Exception:
+        return ''
+    section = ''
+    for line in lines:
+        s = line.strip()
+        if s.startswith('[') and s.endswith(']'):
+            section = s[1:-1]
+            continue
+        if section == 'usd_keybindings' and s.startswith(name + '='):
+            val = s.split('=', 1)[1]
+            return val.split(',')[0].strip()
+    return ''
+
+
+def current_hotkey(cfg):
+    hk = read_shortcut_from_rc(SHORTCUT_NAME)
+    if hk:
+        return hk
+    return cfg.get('hotkey', 'Ctrl+Alt+V')
+
+
+def find_conflict(hotkey):
+    target = hotkey.lower().replace(' ', '')
+    try:
+        with open(KGLOBAL_RC, 'r', encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines()
+    except Exception:
+        return None
+    section = ''
+    for line in lines:
+        s = line.strip()
+        if s.startswith('[') and s.endswith(']'):
+            section = s[1:-1]
+            continue
+        if not s or s.startswith('#') or '=' not in s or s.startswith('_k_friendly_name'):
+            continue
+        name, val = s.split('=', 1)
+        if section == 'usd_keybindings' and name.strip() == SHORTCUT_NAME:
+            continue
+        first = val.split(',')[0]
+        for alt in re.split(r'[\t,]', first):
+            alt = alt.strip()
+            if alt and alt.lower().replace(' ', '') == target:
+                return '%s / %s' % (section, name.strip())
+    return None
+
+
+def gsettings_set(key, value):
+    subprocess.run(
+        ['gsettings', 'set', KEYBINDING_SCHEMA + ':' + KEYBINDING_PATH, key, value],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+
+
+def cmd_hotkey(args):
+    cfg = load_config()
+    if not args:
+        print('当前快捷键：%s' % current_hotkey(cfg))
+        print('修改：voice-input hotkey "Ctrl+Alt+V"（也可以在「系统设置 → 快捷键 → 自定义快捷键」中修改）')
+        return 0
+    try:
+        new = normalize_hotkey(' '.join(args))
+    except ValueError as e:
+        print('快捷键无效：%s' % e)
+        return 1
+    conflict = find_conflict(new)
+    if conflict:
+        print('快捷键 %s 已被占用：%s' % (new, conflict))
+        return 1
+    old = read_shortcut_from_rc(SHORTCUT_NAME) or cfg.get('hotkey', '')
+    try:
+        gsettings_set('name', SHORTCUT_NAME)
+        gsettings_set('action', DESKTOP_FILE)
+        gsettings_set('binding', new)
+    except subprocess.CalledProcessError as e:
+        err = (e.stderr or b'').decode('utf-8', 'ignore').strip()
+        print('写入快捷键设置失败：%s' % err)
+        return 1
+    ok = False
+    for _ in range(30):
+        time.sleep(0.15)
+        rc = read_shortcut_from_rc(SHORTCUT_NAME)
+        if rc and rc.upper() == new.upper():
+            ok = True
+            break
+    if not ok:
+        if old:
+            try:
+                gsettings_set('binding', old)
+            except Exception:
+                pass
+        print('UKUI 没有接受快捷键 %s（可能格式不受支持，或与系统快捷键冲突）' % new)
+        return 1
+    save_config_value('hotkey', new)
+    print('已设置全局快捷键：%s' % new)
+    print('也可以在「系统设置 → 快捷键 → 自定义快捷键」里修改。')
+    return 0
+
+
+def cmd_status():
+    cfg = load_config()
+    print('离线语音输入状态')
+    print('  已注册快捷键：%s' % (read_shortcut_from_rc(SHORTCUT_NAME) or '（未注册）'))
+    print('  配置快捷键：%s' % cfg.get('hotkey', ''))
+    print('  SenseVoice 模型：%s' % ('已就绪' if os.path.exists(MODEL_FILE) and os.path.exists(TOKENS_FILE) else '缺失'))
+    print('  Silero VAD 模型：%s' % ('已就绪' if os.path.exists(VAD_MODEL) else '缺失'))
+    print('  录音命令：%s' % ('可用' if (shutil.which('parecord') or os.path.exists(PARECORD)) else '缺失'))
+    print('  输入命令：%s' % ('可用' if (shutil.which('xdotool') or os.path.exists(XDOTOOL)) else '缺失'))
+    print('  剪贴板命令：%s' % ('可用' if (shutil.which('wl-copy') or os.path.exists(WL_COPY)) else '缺失'))
+    print('  配置目录：%s' % CONFIG_DIR)
+    print('  模型目录：%s' % DATA_DIR)
+    return 0
+
+
+# ---------------------------------------------------------------- 录音与识别
+
+def make_vad(cfg):
+    import sherpa_onnx
+    c = sherpa_onnx.VadModelConfig()
+    c.silero_vad.model = VAD_MODEL
+    c.silero_vad.threshold = cfg_float(cfg, 'vad_threshold', 0.5)
+    c.silero_vad.min_silence_duration = cfg_float(cfg, 'silence_timeout', 0.9)
+    c.silero_vad.min_speech_duration = 0.2
+    max_s = int(cfg_float(cfg, 'max_seconds', 60)) + 5
+    c.silero_vad.max_speech_duration = max_s
+    c.silero_vad.window_size = 512
+    c.sample_rate = 16000
+    c.num_threads = 1
+    c.provider = 'cpu'
+    c.debug = False
+    return sherpa_onnx.VoiceActivityDetector(c, buffer_size_in_seconds=60)
+
+
+class AsrLoader(threading.Thread):
+    def __init__(self, cfg):
+        super().__init__()
+        self.daemon = True
+        self.cfg = cfg
+        self.rec = None
+        self.error = None
+        self.load_time = 0.0
+
+    def run(self):
+        try:
+            t0 = time.monotonic()
+            import sherpa_onnx
+            if not (os.path.exists(MODEL_FILE) and os.path.exists(TOKENS_FILE)):
+                raise RuntimeError('SenseVoice 模型文件缺失：%s' % MODEL_DIR)
+            lang = (self.cfg.get('language', 'auto') or 'auto').strip()
+            self.rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=MODEL_FILE,
+                tokens=TOKENS_FILE,
+                num_threads=cfg_int(self.cfg, 'num_threads', 4),
+                language=lang,
+                use_itn=cfg_bool(self.cfg, 'use_itn', True),
+            )
+            self.load_time = time.monotonic() - t0
+        except Exception as e:
+            self.error = e
+
+    def get(self):
+        self.join()
+        if self.error is not None:
+            raise RuntimeError(str(self.error))
+        return self.rec
+
+
+def decode_audio(rec, samples):
+    stream = rec.create_stream()
+    stream.accept_waveform(16000, samples)
+    rec.decode_stream(stream)
+    text = stream.result.text or ''
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def copy_to_clipboard(text):
+    """用 wl-copy 写入剪贴板（KWin 会把它桥接给 XWayland 应用）。"""
+    if not os.path.exists(WL_COPY):
+        return False
+    try:
+        p = subprocess.Popen(
+            [WL_COPY], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            p.stdin.write(text.encode('utf-8'))
+            p.stdin.close()
+        except Exception:
+            pass
+        try:
+            rc = p.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            rc = None
+        if rc not in (0, None):
+            log('wl-copy 失败 rc=%s' % rc)
+            return False
+        return True
+    except Exception as e:
+        log('wl-copy 异常：%r' % (e,))
+        return False
+
+
+def read_clipboard_text():
+    """读取当前剪贴板文本（失败或没有内容时返回 None）。"""
+    if not os.path.exists(WL_PASTE):
+        return None
+    try:
+        r = subprocess.run([WL_PASTE, '--no-newline'], capture_output=True, timeout=0.8)
+        if r.returncode == 0:
+            return r.stdout.decode('utf-8', 'ignore')
+    except Exception:
+        pass
+    return None
+
+
+def clear_clipboard():
+    if not os.path.exists(WL_COPY):
+        return
+    try:
+        p = subprocess.Popen([WL_COPY, '--clear'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            p.wait(timeout=0.8)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def restore_clipboard(prev_text):
+    if prev_text is None:
+        return
+    if prev_text == '':
+        clear_clipboard()
+    else:
+        copy_to_clipboard(prev_text)
+
+
+def active_window_class():
+    """返回当前活动窗口的 WM_CLASS（小写），用于判断是否是终端。"""
+    try:
+        wid = subprocess.check_output([XDOTOOL, 'getwindowfocus'], timeout=2,
+                                      stderr=subprocess.DEVNULL).decode().strip().splitlines()[-1]
+        xprop = shutil.which('xprop') or '/usr/bin/xprop'
+        out = subprocess.check_output([xprop, '-id', wid, 'WM_CLASS'], timeout=2,
+                                      stderr=subprocess.DEVNULL)
+        return out.decode('utf-8', 'ignore').lower()
+    except Exception:
+        return ''
+
+
+TERMINAL_CLASSES = ('terminal', 'xterm', 'konsole', 'alacritty', 'kitty', 'terminator',
+                    'tilix', 'guake', 'tilda', 'qterminal', 'lxterminal')
+
+
+def _wl_msg(obj, opcode, payload=b''):
+    import struct
+    size = 8 + len(payload)
+    return struct.pack('<II', obj, (size << 16) | opcode) + payload
+
+
+def _wl_str(s):
+    import struct
+    b = s.encode('utf-8') + b'\x00'
+    return struct.pack('<I', len(b)) + b + b'\x00' * ((-len(b)) % 4)
+
+
+def _wl_parse_str(payload, off):
+    import struct
+    ln = struct.unpack_from('<I', payload, off)[0]
+    off += 4
+    raw = payload[off:off + ln]
+    off += (ln + 3) & ~3
+    return raw.rstrip(b'\x00').decode('utf-8', 'ignore'), off
+
+
+def kwin_fake_input_keys(key_events):
+    """通过 KWin Wayland 的 org_kde_kwin_fake_input 协议注入键盘事件。
+
+    本机 KWin Wayland 下 xdotool 的 XTEST 对窗口无效，而该协议由合成器直接处理，
+    对 XWayland 和原生 Wayland 应用都有效。key_events 为 [(evdev键码, 是否按下), ...]。
+    """
+    import socket
+    import struct
+    rt = os.environ.get('XDG_RUNTIME_DIR') or ('/run/user/%d' % os.getuid())
+    path = os.path.join(rt, os.environ.get('WAYLAND_DISPLAY') or 'wayland-0')
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect(path)
+        s.sendall(_wl_msg(1, 1, struct.pack('<I', 2)))  # wl_display.get_registry(new id 2)
+        fake_name = None
+        fake_ver = 0
+        buf = b''
+        deadline = time.time() + 1.2
+        while time.time() < deadline and fake_name is None:
+            try:
+                data = s.recv(65536)
+            except socket.timeout:
+                break
+            if not data:
+                break
+            buf += data
+            while len(buf) >= 8:
+                obj, so = struct.unpack_from('<II', buf, 0)
+                size = so >> 16
+                opcode = so & 0xffff
+                if size < 8 or len(buf) < size:
+                    break
+                payload = buf[8:size]
+                buf = buf[size:]
+                if obj == 2 and opcode == 0:  # wl_registry.global
+                    name = struct.unpack_from('<I', payload, 0)[0]
+                    iface, off = _wl_parse_str(payload, 4)
+                    if iface == 'org_kde_kwin_fake_input' and off + 4 <= len(payload):
+                        fake_name = name
+                        fake_ver = struct.unpack_from('<I', payload, off)[0]
+        if fake_name is None or fake_ver < 4:
+            return False
+        ver = min(fake_ver, 4)
+        # wl_registry.bind(name, interface, version, new id 3)
+        s.sendall(_wl_msg(2, 0, struct.pack('<I', fake_name) + _wl_str('org_kde_kwin_fake_input') +
+                          struct.pack('<II', ver, 3)))
+        # authenticate（KWin 5.27 的 fakeinput 后端收到后即放行）
+        s.sendall(_wl_msg(3, 0, _wl_str(APP_NAME) + _wl_str('全局语音输入文字')))
+        time.sleep(0.03)
+        for code, press in key_events:
+            s.sendall(_wl_msg(3, 10, struct.pack('<II', int(code), 1 if press else 0)))
+            time.sleep(0.035)
+        time.sleep(0.12)
+        return True
+    except Exception as e:
+        log('fake_input 异常：%r' % (e,))
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+KEY_LEFTCTRL = 29
+KEY_LEFTSHIFT = 42
+KEY_V = 47
+
+
+def paste_via_clipboard(text):
+    """剪贴板 + Ctrl+V 粘贴（保存并恢复原剪贴板），兼容中文输入法。"""
+    prev = read_clipboard_text()
+    if not copy_to_clipboard(text):
+        return False
+    time.sleep(0.30)  # 等 KWin 把 Wayland 剪贴板同步给 XWayland 应用
+    is_terminal = any(t in active_window_class() for t in TERMINAL_CLASSES)
+    if is_terminal:
+        keys = [(KEY_LEFTCTRL, True), (KEY_LEFTSHIFT, True), (KEY_V, True),
+                (KEY_V, False), (KEY_LEFTSHIFT, False), (KEY_LEFTCTRL, False)]
+    else:
+        keys = [(KEY_LEFTCTRL, True), (KEY_V, True), (KEY_V, False), (KEY_LEFTCTRL, False)]
+    ok = kwin_fake_input_keys(keys)
+    if not ok and os.path.exists(XDOTOOL):
+        # 非 KWin Wayland 环境退回 xdotool
+        key = 'ctrl+shift+v' if is_terminal else 'ctrl+v'
+        try:
+            r = subprocess.run([XDOTOOL, 'key', '--clearmodifiers', key],
+                               timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            ok = (r.returncode == 0)
+            if not ok:
+                log('xdotool 粘贴失败 rc=%s err=%s' % (r.returncode, (r.stderr or b'').decode('utf-8', 'ignore')[:200]))
+        except Exception as e:
+            log('xdotool 粘贴异常：%r' % (e,))
+    if ok:
+        time.sleep(0.45)  # 等目标程序读取完剪贴板
+        restore_clipboard(prev)
+    return ok
+
+
+def type_via_xdotool(text):
+    if not os.path.exists(XDOTOOL):
+        return False
+    try:
+        r = subprocess.run(
+            [XDOTOOL, 'type', '--clearmodifiers', '--delay', '10', '--', text],
+            timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        if r.returncode == 0:
+            return True
+        log('xdotool 输入失败 rc=%s err=%s' % (r.returncode, (r.stderr or b'').decode('utf-8', 'ignore')[:200]))
+    except Exception as e:
+        log('xdotool 异常：%r' % (e,))
+    return False
+
+
+def type_text(text):
+    """返回 'paste'（剪贴板粘贴成功）、'type'（模拟键入成功）、'clipboard'（仅复制）或 ''。"""
+    if paste_via_clipboard(text):
+        return 'paste'
+    if type_via_xdotool(text):
+        return 'type'
+    if copy_to_clipboard(text):
+        return 'clipboard'
+    return ''
+
+
+class OverlaySender:
+    """与 voice-input-overlay 浮窗通信（stdin 写 JSON 行）。"""
+
+    def __init__(self, enabled):
+        self.proc = None
+        if enabled and os.path.exists(OVERLAY) and os.environ.get('DISPLAY'):
+            try:
+                self.proc = subprocess.Popen(
+                    [OVERLAY], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True)
+            except Exception:
+                self.proc = None
+
+    def send(self, state, text='', hint=None):
+        if self.proc is None:
+            return
+        try:
+            obj = {'state': state, 'text': text}
+            if hint is not None:
+                obj['hint'] = hint
+            self.proc.stdin.write((json.dumps(obj, ensure_ascii=False) + '\n').encode('utf-8'))
+            self.proc.stdin.flush()
+        except Exception:
+            pass
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+
+
+class StreamClient:
+    """连接常驻流式识别服务（voice-input-streamd），实时获取未定稿文字。"""
+
+    def __init__(self):
+        self.sock = None
+        self.buf = b''
+        if not os.path.exists(STREAM_SOCK):
+            return
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(1.0)
+            s.connect(STREAM_SOCK)
+            self.sock = s
+            resp = self._request({'cmd': 'start'}, timeout=2.0)
+            if not resp or not resp.get('ok'):
+                self.close()
+        except Exception:
+            self.close()
+
+    @property
+    def ok(self):
+        return self.sock is not None
+
+    def _request(self, obj, timeout=0.8):
+        if self.sock is None:
+            return None
+        try:
+            self.sock.settimeout(timeout)
+            self.sock.sendall((json.dumps(obj) + '\n').encode('utf-8'))
+            while b'\n' not in self.buf:
+                data = self.sock.recv(65536)
+                if not data:
+                    raise OSError('stream closed')
+                self.buf += data
+            line, self.buf = self.buf.split(b'\n', 1)
+            return json.loads(line.decode('utf-8'))
+        except Exception:
+            self.close()
+            return None
+
+    def audio(self, pcm_bytes):
+        if self.sock is None:
+            return ''
+        r = self._request({'cmd': 'audio', 'pcm': base64.b64encode(pcm_bytes).decode('ascii')})
+        if not r:
+            return ''
+        return r.get('text', '') or ''
+
+    def stop(self):
+        if self.sock is None:
+            return ''
+        r = self._request({'cmd': 'stop'}, timeout=1.0)
+        self.close()
+        return (r or {}).get('text', '') or ''
+
+    def close(self):
+        try:
+            if self.sock is not None:
+                self.sock.close()
+        except Exception:
+            pass
+        self.sock = None
+        self.buf = b''
+
+
+def run_record(cfg, dry_run=False, quiet_notify=False, device_override='', no_speech_override=0,
+               hold_mode=False, use_overlay=True):
+    import numpy as np
+
+    hotkey = current_hotkey(cfg)
+    hold_label = (cfg.get('hold_key_label') or '').strip() or \
+        HOLD_KEY_LABELS.get((cfg.get('hold_key', 'rightalt') or 'rightalt').strip().lower()) or \
+        ('按键 %d' % cfg_int(cfg, 'hold_key_code', 100))
+    show_notify = (not quiet_notify) and cfg_bool(cfg, 'show_notifications', True)
+    overlay_on = bool(use_overlay) and cfg_bool(cfg, 'overlay_enabled', True)
+    final_pass = cfg_bool(cfg, 'final_pass', True)
+
+    overlay = OverlaySender(overlay_on)
+    stream = StreamClient() if overlay_on else None
+    hint_text = ('正在听… 松开%s结束' % hold_label) if hold_mode else \
+        ('正在听… 说完停顿自动结束，或再按 %s 结束' % hotkey)
+    if overlay_on:
+        overlay.send('listening', '', hint_text)
+
+    if show_notify and not overlay_on and not hold_mode:
+        notify(APP_NAME, '正在听… 说完停顿自动结束，或再按 %s 结束' % hotkey, timeout=4000)
+
+    cmd = [PARECORD, '--rate=16000', '--channels=1', '--format=s16le', '--raw', '--latency-msec=20']
+    dev = device_override or cfg.get('mic_device', '').strip()
+    if dev and dev != 'default':
+        cmd.insert(1, '--device=' + dev)
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    except Exception as e:
+        log('parecord 启动失败：%r' % (e,))
+        notify('无法启动录音', '请检查 parecord 与麦克风。', quiet=not show_notify)
+        return 1
+
+    # 先把录音跑起来，随后初始化 VAD 与后台加载 ASR 模型（重叠，减少等待）
+    try:
+        vad = make_vad(cfg)
+    except Exception as e:
+        log('VAD 初始化失败：%r' % (e,))
+        proc.terminate()
+        notify('离线语音输入初始化失败', str(e)[:120], quiet=not show_notify)
+        return 1
+
+    # 定稿模型提前后台加载：与「按键按下→开口说话」重叠，消除短句松开后等待模型加载的延迟。
+    # 关闭 preload_model 时回退为「检测到说话才加载」，减少误触时的 CPU/内存开销。
+    loader = None
+    if final_pass and cfg_bool(cfg, 'preload_model', True):
+        loader = AsrLoader(cfg)
+        loader.start()
+
+    no_speech_timeout = no_speech_override or cfg_float(cfg, 'no_speech_timeout', 8)
+    max_seconds = cfg_float(cfg, 'max_seconds', 60)
+
+    chunks = []
+    total = 0
+    speech_started = False
+    keep_from = 0
+    max_rms = 0.0
+    reason = 'unknown'
+    buf = bytearray()
+    t0 = time.monotonic()
+    pcm_pending = bytearray()
+    last_partial = ''
+    if overlay_on and stream is not None and not stream.ok:
+        log('流式识别服务不可用（stream.sock），本次仅显示定稿结果')
+        stream = None
+
+    try:
+        while True:
+            if STOP_REQUESTED:
+                reason = 'manual_stop'
+                break
+            data = proc.stdout.read(4096)
+            if not data:
+                reason = 'mic_eof'
+                break
+            buf.extend(data)
+            stop_now = False
+            while len(buf) >= 1024:
+                raw = bytes(buf[:1024])
+                del buf[:1024]
+                arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                chunks.append(arr)
+                total += len(arr)
+                if stream is not None:
+                    pcm_pending.extend(raw)
+                rms = float(np.sqrt((arr * arr).mean()))
+                if rms > max_rms:
+                    max_rms = rms
+                vad.accept_waveform(arr)
+                cur = vad.is_speech_detected()
+                if cur and not speech_started:
+                    speech_started = True
+                    keep_from = max(0, total - 6400)  # 前留 0.4 秒，避免吞掉第一个字
+                    log('检测到说话，%.2fs' % (time.monotonic() - t0))
+                    if final_pass and loader is None:
+                        loader = AsrLoader(cfg)
+                        loader.start()
+                    if hold_mode and show_notify and not overlay_on:
+                        notify(APP_NAME, '正在听… 松开%s结束' % hold_label, timeout=1500)
+                if stream is not None and len(pcm_pending) >= 4800:
+                    # 每 0.15 秒送一块音频给流式服务，刷新未定稿（灰字）
+                    part = bytes(pcm_pending)
+                    del pcm_pending[:]
+                    t_text = stream.audio(part)
+                    if stream.sock is None:
+                        stream = None
+                    elif t_text and t_text != last_partial:
+                        last_partial = t_text
+                        if overlay_on:
+                            overlay.send('partial', t_text, hint_text)
+                if (not hold_mode) and speech_started and not cur:
+                    reason = 'vad_end'
+                    stop_now = True
+                    break
+                if STOP_REQUESTED:
+                    reason = 'manual_stop'
+                    stop_now = True
+                    break
+                elapsed = time.monotonic() - t0
+                if (not hold_mode) and not speech_started and elapsed > no_speech_timeout:
+                    reason = 'no_speech'
+                    stop_now = True
+                    break
+                if elapsed > max_seconds:
+                    reason = 'max_len'
+                    stop_now = True
+                    break
+            if stop_now:
+                break
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                proc.kill()
+        for st_io in (proc.stdout,):
+            try:
+                st_io.close()
+            except Exception:
+                pass
+
+    # 结束流式会话：补尾静音并拿到流式最终结果（若服务不可用则为空）
+    stream_final = ''
+    if stream is not None:
+        stream_final = stream.stop()
+        stream = None
+    stream_had_text = bool(stream_final or last_partial)
+
+    dur = total / 16000.0
+    if reason == 'mic_eof' and total == 0:
+        log('parecord 提前退出 rc=%s' % proc.returncode)
+        if overlay_on:
+            overlay.send('error', '麦克风启动失败')
+        notify('无法录音', '麦克风启动失败，请检查录音设备。', quiet=not show_notify)
+        return 1
+    if reason == 'no_speech' or total == 0:
+        log('没有检测到说话（%.1fs，max_rms=%.4f）' % (dur, max_rms))
+        if not hold_mode:
+            if overlay_on:
+                overlay.send('error', '没有听到说话声')
+            notify(APP_NAME, '没有听到说话声', quiet=not show_notify)
+        return 0
+
+    audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+    if speech_started:
+        audio = audio[keep_from:]
+    elif max_rms < 0.006:
+        log('无语音（%.1fs，max_rms=%.4f）' % (dur, max_rms))
+        if not hold_mode:
+            if overlay_on:
+                overlay.send('error', '没有听到说话声')
+            notify(APP_NAME, '没有听到说话声', quiet=not show_notify)
+        return 0
+
+    t_dec = time.monotonic()
+    load_time = 0.0
+    text = ''
+    if final_pass:
+        if overlay_on:
+            overlay.send('finalizing', stream_final or last_partial, '正在定稿…')
+        if loader is None:
+            loader = AsrLoader(cfg)
+            loader.start()
+        try:
+            rec = loader.get()
+            text = decode_audio(rec, audio)
+            load_time = loader.load_time
+        except Exception as e:
+            log('识别失败：%r' % (e,))
+            if overlay_on:
+                overlay.send('error', '识别失败：%s' % str(e)[:40])
+            notify('识别失败', str(e)[:120], quiet=not show_notify)
+            return 1
+    else:
+        # 省资源模式：直接用流式结果定稿；若流式服务不可用则退回离线模型
+        text = re.sub(r'\s+', ' ', stream_final or last_partial or '').strip()
+        if not text:
+            if overlay_on:
+                overlay.send('finalizing', '', '正在定稿…')
+            if loader is None:
+                loader = AsrLoader(cfg)
+                loader.start()
+            try:
+                rec = loader.get()
+                text = decode_audio(rec, audio)
+                load_time = loader.load_time
+            except Exception as e:
+                log('识别失败：%r' % (e,))
+                if overlay_on:
+                    overlay.send('error', '识别失败：%s' % str(e)[:40])
+                notify('识别失败', str(e)[:120], quiet=not show_notify)
+                return 1
+    dt_dec = time.monotonic() - t_dec
+    log('完成：reason=%s 音频=%.2fs 加载=%.2fs 识别=%.2fs 字数=%d%s' % (
+        reason, len(audio) / 16000.0, load_time, dt_dec, len(text),
+        ' 实时=1' if stream_had_text else ' 实时=0'))
+
+    if not text:
+        if overlay_on:
+            overlay.send('error', '没有识别到内容')
+        notify(APP_NAME, '没有识别到内容', quiet=not show_notify)
+        return 0
+
+    if overlay_on:
+        overlay.send('final', text)
+
+    if dry_run:
+        print(text, flush=True)
+        return 0
+
+    method = type_text(text)
+    log('输入方式：%s' % (method or '失败'))
+    if method in ('paste', 'type'):
+        if not overlay_on:
+            notify('已输入 %d 个字' % len(text), timeout=1200, quiet=not show_notify)
+        return 0
+    if method == 'clipboard':
+        notify('已复制到剪贴板', '请按 Ctrl+V 粘贴', timeout=2500, quiet=not show_notify)
+        return 0
+    notify('无法输入文字', '既无法模拟键盘，也无法写入剪贴板。', quiet=not show_notify)
+    return 1
+
+
+def cmd_transcribe(path):
+    import wave
+    import numpy as np
+    import sherpa_onnx
+    if not os.path.exists(path):
+        print('文件不存在：%s' % path)
+        return 1
+    cfg = load_config()
+    with wave.open(path, 'rb') as w:
+        ch = w.getnchannels()
+        sw = w.getsampwidth()
+        rate = w.getframerate()
+        raw = w.readframes(w.getnframes())
+    if sw != 2:
+        print('仅支持 16bit PCM wav')
+        return 1
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if ch > 1:
+        samples = samples.reshape(-1, ch).mean(axis=1)
+    if rate != 16000:
+        # 简单线性重采样（只用于测试）
+        n = int(len(samples) * 16000.0 / rate)
+        idx = np.linspace(0, len(samples) - 1, n).astype(np.int64)
+        samples = samples[idx]
+    lang = (cfg.get('language', 'auto') or 'auto').strip()
+    t0 = time.monotonic()
+    rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=MODEL_FILE, tokens=TOKENS_FILE,
+        num_threads=cfg_int(cfg, 'num_threads', 4),
+        language=lang, use_itn=cfg_bool(cfg, 'use_itn', True),
+    )
+    t1 = time.monotonic()
+    text = decode_audio(rec, samples.astype(np.float32))
+    t2 = time.monotonic()
+    print('加载 %.2fs，识别 %.2fs，音频 %.2fs' % (t1 - t0, t2 - t1, len(samples) / 16000.0))
+    print(text)
+    return 0
+
+
+# ---------------------------------------------------------------- 入口
+
+USAGE = """离线语音输入（SenseVoice 离线识别，数据不出本机）
+
+用法：
+  voice-input                    开始/结束一次语音输入（由全局快捷键调用）
+  voice-input hotkey [组合键]    查看或修改全局快捷键，如 voice-input hotkey Ctrl+Alt+V
+  voice-input status             查看安装与快捷键状态
+  voice-input transcribe a.wav   识别一个 16kHz 单声道 wav 文件并打印文字
+  voice-input --dry-run          录音并识别，但只打印文字、不输入到窗口
+  voice-input --device NAME      指定录音设备（pulse 源名称）
+  voice-input --hold             按住说话模式：由 voice-input-holdd 在按下时启动、松开时停止
+  voice-input --no-overlay       不显示实时字幕浮窗（灰字→白字），仅定稿后输入
+"""
+
+
+def main():
+    signal.signal(signal.SIGUSR1, _on_sigusr1)
+    args = sys.argv[1:]
+    if args and args[0] in ('-h', '--help', 'help'):
+        print(USAGE)
+        return 0
+    if args and args[0] == 'hotkey':
+        return cmd_hotkey(args[1:])
+    if args and args[0] == 'status':
+        return cmd_status()
+    if args and args[0] == 'transcribe':
+        if len(args) < 2:
+            print(USAGE)
+            return 1
+        return cmd_transcribe(args[1])
+
+    cfg = load_config()
+    dry_run = '--dry-run' in args or '--print-result' in args
+    quiet_notify = '--no-notify' in args
+    hold_mode = '--hold' in args
+    use_overlay = '--no-overlay' not in args
+    device = ''
+    no_speech = 0.0
+    i = 0
+    while i < len(args):
+        if args[i] == '--device' and i + 1 < len(args):
+            device = args[i + 1]
+            i += 2
+            continue
+        if args[i] == '--no-speech-timeout' and i + 1 < len(args):
+            try:
+                no_speech = float(args[i + 1])
+            except ValueError:
+                pass
+            i += 2
+            continue
+        i += 1
+
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    # 已有录音在跑：第二次按快捷键 = 结束录音
+    if os.path.exists(LOCK_FILE):
+        try:
+            with open(LOCK_FILE, 'r') as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+            os.kill(pid, signal.SIGUSR1)
+            return 0
+        except Exception:
+            # 锁文件已过期（进程不存在）：清掉后正常开始新录音
+            try:
+                os.unlink(LOCK_FILE)
+            except Exception:
+                pass
+    try:
+        fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+    except FileExistsError:
+        # 极短时间内再次触发：当作结束刚才那次
+        try:
+            with open(LOCK_FILE, 'r') as f:
+                os.kill(int(f.read().strip()), signal.SIGUSR1)
+        except Exception:
+            pass
+        return 0
+    try:
+        return run_record(cfg, dry_run=dry_run, quiet_notify=quiet_notify,
+                          device_override=device, no_speech_override=no_speech,
+                          hold_mode=hold_mode, use_overlay=use_overlay)
+    finally:
+        try:
+            with open(LOCK_FILE, 'r') as f:
+                content = f.read().strip()
+            if content == str(os.getpid()):
+                os.unlink(LOCK_FILE)
+        except Exception:
+            pass
+
+
+if __name__ == '__main__':
+    sys.exit(main())
