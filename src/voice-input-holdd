@@ -1,0 +1,400 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""离线语音输入「按住说话」后台服务。
+
+监听键盘事件设备（/dev/input/event*）中的右 Alt（或右 Ctrl）：
+按下时启动 `voice-input --hold` 开始录音，松开时给录音进程发 SIGUSR1 结束并识别。
+只需读取事件设备权限（由 voice-input-settings 一键授权），常驻内存很小。
+"""
+
+import configparser
+import errno
+import fcntl
+import glob
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser('~')
+VOICE_INPUT = os.path.join(HOME, '.local', 'bin', 'voice-input')
+CONFIG_FILE = os.path.join(HOME, '.config', 'voice-input', 'config.ini')
+DATA_DIR = os.path.join(HOME, '.local', 'share', 'voice-input')
+LOG_FILE = os.path.join(DATA_DIR, 'holdd.log')
+RUNTIME_DIR = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or ('/run/user/%d' % os.getuid()),
+                           'voice-input')
+RECORD_LOCK = os.path.join(RUNTIME_DIR, 'recording.pid')
+DAEMON_PID = os.path.join(RUNTIME_DIR, 'holdd.pid')
+
+KEY_MAP = {'rightalt': 100, 'rightctrl': 97}
+KEY_LABELS = {'rightalt': '右 Alt', 'rightctrl': '右 Ctrl'}
+EV_KEY = 1
+KEY_MAX = 0x2ff
+EVENT_FMT = '@llHHi'
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+
+RUNNING = True
+
+
+def log(msg):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        try:
+            if os.path.getsize(LOG_FILE) > 64 * 1024:
+                if os.path.exists(LOG_FILE + '.1'):
+                    os.replace(LOG_FILE + '.1', LOG_FILE + '.2')
+                os.replace(LOG_FILE, LOG_FILE + '.1')
+        except OSError:
+            pass
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), msg))
+    except Exception:
+        pass
+
+
+def load_conf():
+    cp = configparser.ConfigParser()
+    cp['voice'] = {'hold_enabled': 'true', 'hold_key': 'rightalt',
+                   'hold_key_code': '', 'hold_key_label': ''}
+    if os.path.exists(CONFIG_FILE):
+        try:
+            cp.read(CONFIG_FILE, encoding='utf-8')
+        except Exception:
+            pass
+    enabled = str(cp.get('voice', 'hold_enabled', fallback='true')).strip().lower() in ('1', 'true', 'yes', 'on')
+    key = str(cp.get('voice', 'hold_key', fallback='rightalt')).strip().lower()
+    if key not in KEY_MAP:
+        key = 'rightalt'
+    code = KEY_MAP[key]
+    try:
+        code_cfg = int(str(cp.get('voice', 'hold_key_code', fallback='')).strip())
+        if 0 < code_cfg <= KEY_MAX:
+            code = code_cfg
+    except Exception:
+        pass
+    label = str(cp.get('voice', 'hold_key_label', fallback='')).strip() or KEY_LABELS.get(key, '右 Alt')
+    return enabled, code, label
+
+
+def read_pid(path):
+    try:
+        with open(path, 'r') as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def recording_pid():
+    pid = read_pid(RECORD_LOCK)
+    if pid and pid_alive(pid):
+        return pid
+    return None
+
+
+def _ioc_gbit(ev, length):
+    return (2 << 30) | (length << 16) | (0x45 << 8) | (0x20 + ev)
+
+
+def device_has_key(fd, code):
+    buf = bytearray((KEY_MAX + 8) // 8)
+    try:
+        fcntl.ioctl(fd, _ioc_gbit(EV_KEY, len(buf)), buf, True)
+    except OSError:
+        return False
+    return bool(buf[code // 8] & (1 << (code % 8)))
+
+
+def scan_devices(hold_code, explicit=None):
+    """返回 (可用设备路径列表, 是否有设备因权限打不开)。"""
+    paths = [explicit] if explicit else sorted(glob.glob('/dev/input/event*'))
+    good = []
+    denied = False
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno in (errno.EACCES, errno.EPERM):
+                denied = True
+            continue
+        try:
+            if explicit or device_has_key(fd, hold_code):
+                good.append(path)
+        finally:
+            os.close(fd)
+    return good, denied
+
+
+def try_spawn():
+    if recording_pid():
+        return False
+    try:
+        p = subprocess.Popen([VOICE_INPUT, '--hold'], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        log('开始录音 pid=%d' % p.pid)
+        return True
+    except Exception as e:
+        log('启动 voice-input 失败：%r' % (e,))
+        return False
+
+
+def notify(body):
+    exe = '/usr/bin/notify-send'
+    if os.path.exists(exe):
+        try:
+            subprocess.Popen([exe, '-a', '离线语音输入', '-i', 'audio-input-microphone', '-t', '3500',
+                              '按住说话需要授权', body], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+
+def run_daemon(explicit_device=None):
+    global RUNNING
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    enabled, hold_code, label = load_conf()
+    if not enabled:
+        log('按住说话已在设置中关闭，服务退出')
+        return 0
+
+    old = read_pid(DAEMON_PID)
+    if old and old != os.getpid() and pid_alive(old):
+        log('已有服务在运行 pid=%d，退出' % old)
+        return 0
+    with open(DAEMON_PID, 'w') as f:
+        f.write(str(os.getpid()))
+
+    def on_term(signum, frame):
+        global RUNNING
+        RUNNING = False
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    pools = {}        # path -> {'fd': fd, 'buf': bytearray}
+    key_down = False
+    spawn_pending = False
+    stop_pending_until = 0.0
+    last_scan = -10.0
+    first_scan = True
+    logged_no_perm = False
+    exit_code = 0
+    log('按住说话服务启动（按键：%s，键码 %d）' % (label, hold_code))
+
+    try:
+        while RUNNING:
+            now = time.monotonic()
+            if now - last_scan > 5.0:
+                last_scan = now
+                good, denied = scan_devices(hold_code, explicit_device)
+                if first_scan:
+                    first_scan = False
+                    if explicit_device is None and not good and denied:
+                        log('没有权限读取键盘事件设备（/dev/input/event*），等待用户在设置窗口授权')
+                        notify('请在「离线语音输入设置」中点击「保存并应用」完成一次授权。')
+                        exit_code = 2
+                        break
+                # 移除失效设备
+                for path in list(pools.keys()):
+                    if path not in good:
+                        try:
+                            os.close(pools[path]['fd'])
+                        except Exception:
+                            pass
+                        pools.pop(path, None)
+                # 添加新设备
+                for path in good:
+                    if path in pools:
+                        continue
+                    try:
+                        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                        pools[path] = {'fd': fd, 'buf': bytearray()}
+                        log('监听设备 %s' % path)
+                    except OSError as e:
+                        if e.errno in (errno.EACCES, errno.EPERM):
+                            denied = True
+                if not pools and denied and not logged_no_perm:
+                    logged_no_perm = True
+                    log('没有权限读取键盘事件设备（/dev/input/event*），请在设置窗口授权')
+                    notify('请在「离线语音输入设置」中点击「保存并应用」完成一次授权。')
+                if pools and not denied:
+                    logged_no_perm = False
+
+            if spawn_pending and key_down and not recording_pid():
+                if try_spawn():
+                    spawn_pending = False
+
+            if stop_pending_until:
+                if time.monotonic() >= stop_pending_until:
+                    stop_pending_until = 0.0
+                else:
+                    pid = recording_pid()
+                    if pid:
+                        try:
+                            os.kill(pid, signal.SIGUSR1)
+                            log('补发停止信号 pid=%d' % pid)
+                        except Exception:
+                            pass
+                        stop_pending_until = 0.0
+
+            fds = [p['fd'] for p in pools.values()]
+            if not fds:
+                time.sleep(0.2)
+                continue
+            # 有键按下时 select 会立刻返回；空闲时按需唤醒（最多 1 秒一次，用于扫描新设备/补发停止）
+            timeout = 1.0
+            if spawn_pending or stop_pending_until:
+                timeout = 0.05
+            try:
+                ready, _, _ = select.select(fds, [], [], timeout)
+            except (OSError, ValueError):
+                ready = []
+            for path, p in list(pools.items()):
+                if p['fd'] not in ready:
+                    continue
+                try:
+                    data = os.read(p['fd'], EVENT_SIZE * 64)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        continue
+                    data = b''
+                if not data:
+                    # 设备被移除或测试流结束
+                    try:
+                        os.close(p['fd'])
+                    except Exception:
+                        pass
+                    pools.pop(path, None)
+                    continue
+                p['buf'].extend(data)
+                while len(p['buf']) >= EVENT_SIZE:
+                    raw = bytes(p['buf'][:EVENT_SIZE])
+                    del p['buf'][:EVENT_SIZE]
+                    _sec, _usec, etype, code, value = struct.unpack(EVENT_FMT, raw)
+                    if etype != EV_KEY or code != hold_code:
+                        continue
+                    if value == 1:  # 按下
+                        if not key_down:
+                            key_down = True
+                            log('按下 %s' % label)
+                            if not try_spawn():
+                                spawn_pending = True
+                                log('上一轮处理未结束，等待后开始')
+                    elif value == 0:  # 松开
+                        if key_down:
+                            key_down = False
+                            spawn_pending = False
+                            sent = False
+                            if recording_pid():
+                                try:
+                                    os.kill(recording_pid(), signal.SIGUSR1)
+                                    sent = True
+                                    log('松开 %s，已通知结束' % label)
+                                except Exception:
+                                    pass
+                            if not sent:
+                                # 录音进程可能才刚启动，稍后补发停止信号（太短则无语音自动丢弃）
+                                stop_pending_until = time.monotonic() + 1.2
+                                log('松开 %s，等待录音进程就绪后结束' % label)
+    finally:
+        for p in pools.values():
+            try:
+                os.close(p['fd'])
+            except Exception:
+                pass
+        pid = read_pid(DAEMON_PID)
+        if pid == os.getpid():
+            try:
+                os.unlink(DAEMON_PID)
+            except Exception:
+                pass
+        log('按住说话服务退出')
+    return exit_code
+
+
+def stop_daemon():
+    pid = read_pid(DAEMON_PID)
+    if pid and pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        for _ in range(30):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.05)
+    try:
+        if read_pid(DAEMON_PID) == pid:
+            os.unlink(DAEMON_PID)
+    except Exception:
+        pass
+
+
+def start_daemon_bg():
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), '--run'],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception as e:
+        log('后台启动失败：%r' % (e,))
+
+
+def status():
+    enabled, code, label = load_conf()
+    pid = read_pid(DAEMON_PID)
+    if not enabled:
+        print('disabled')
+        return 0
+    if pid and pid_alive(pid):
+        print('running %d %s' % (pid, label))
+        return 0
+    good, denied = scan_devices(code)
+    if denied and not good:
+        print('no_permission')
+    else:
+        print('stopped')
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == '--status':
+        return status()
+    if args and args[0] == '--stop':
+        stop_daemon()
+        print('stopped')
+        return 0
+    if args and args[0] == '--restart':
+        stop_daemon()
+        start_daemon_bg()
+        print('started')
+        return 0
+    explicit = None
+    if '--device' in args:
+        try:
+            explicit = args[args.index('--device') + 1]
+        except IndexError:
+            pass
+    if args and args[0] == '--stop-recording':
+        pid = recording_pid()
+        if pid:
+            os.kill(pid, signal.SIGUSR1)
+        return 0
+    return run_daemon(explicit_device=explicit)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
