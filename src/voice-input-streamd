@@ -1,0 +1,343 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""离线语音输入：实时流式识别服务（常驻，约 130 MB 内存）。
+
+用 sherpa-onnx 的流式 Zipformer2-CTC 中文小模型，把「按住说话」过程中的音频
+实时解出未定稿文字（灰字），供 voice-input-overlay 浮窗显示。
+最终定稿仍由 voice-input 用 SenseVoice 完成（高精度、带标点）。
+
+协议：$XDG_RUNTIME_DIR/voice-input/stream.sock，按行 JSON：
+  {"cmd":"start"}                      -> {"ok":true}
+  {"cmd":"audio","pcm":"<base64 s16le>"} -> {"ok":true,"text":"..."}
+  {"cmd":"stop"}                       -> {"ok":true,"text":"..."}（补充尾部静音后给出最终流式结果）
+"""
+
+import base64
+import configparser
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser('~')
+CONFIG_FILE = os.path.join(HOME, '.config', 'voice-input', 'config.ini')
+DATA_DIR = os.path.join(HOME, '.local', 'share', 'voice-input')
+LOG_FILE = os.path.join(DATA_DIR, 'streamd.log')
+MODEL_DIR = os.path.join(DATA_DIR, 'models', 'streaming-zipformer-small-ctc')
+MODEL_FILE = os.path.join(MODEL_DIR, 'model.int8.onnx')
+TOKENS_FILE = os.path.join(MODEL_DIR, 'tokens.txt')
+RUNTIME_DIR = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or ('/run/user/%d' % os.getuid()),
+                           'voice-input')
+SOCKET_PATH = os.path.join(RUNTIME_DIR, 'stream.sock')
+PID_FILE = os.path.join(RUNTIME_DIR, 'streamd.pid')
+
+RUNNING = True
+MODEL_SAMPLE_RATE = 16000
+TAIL_PAD_SECONDS = 0.66
+
+
+def log(msg):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        try:
+            if os.path.getsize(LOG_FILE) > 64 * 1024:
+                if os.path.exists(LOG_FILE + '.1'):
+                    os.replace(LOG_FILE + '.1', LOG_FILE + '.2')
+                os.replace(LOG_FILE, LOG_FILE + '.1')
+        except OSError:
+            pass
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), msg))
+    except Exception:
+        pass
+
+
+def load_conf():
+    cp = configparser.ConfigParser()
+    cp['voice'] = {'overlay_enabled': 'true', 'stream_threads': '2'}
+    if os.path.exists(CONFIG_FILE):
+        try:
+            cp.read(CONFIG_FILE, encoding='utf-8')
+        except Exception:
+            pass
+    enabled = str(cp.get('voice', 'overlay_enabled', fallback='true')).strip().lower() in ('1', 'true', 'yes', 'on')
+    try:
+        threads = int(float(str(cp.get('voice', 'stream_threads', fallback='2')).strip()))
+    except Exception:
+        threads = 2
+    threads = min(8, max(1, threads))
+    return enabled, threads
+
+
+def read_pid(path):
+    try:
+        with open(path, 'r') as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def socket_ready():
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.3)
+        s.connect(SOCKET_PATH)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def load_model(threads):
+    import numpy as np  # noqa: F401
+    import sherpa_onnx
+    t0 = time.monotonic()
+    rec = sherpa_onnx.OnlineRecognizer.from_zipformer2_ctc(
+        tokens=TOKENS_FILE,
+        model=MODEL_FILE,
+        num_threads=threads,
+        sample_rate=16000,
+        feature_dim=80,
+        enable_endpoint_detection=False,
+        decoding_method='greedy_search',
+    )
+    return rec, time.monotonic() - t0
+
+
+def handle_client(conn, rec, np):
+    conn.settimeout(5.0)
+    buf = b''
+    stream = None
+
+    def send(obj):
+        conn.sendall((json.dumps(obj, ensure_ascii=False) + '\n').encode('utf-8'))
+
+    def new_stream():
+        return rec.create_stream()
+
+    def finish_stream():
+        nonlocal stream
+        if stream is None:
+            return ''
+        tail = np.zeros(int(TAIL_PAD_SECONDS * MODEL_SAMPLE_RATE), dtype=np.float32)
+        stream.accept_waveform(MODEL_SAMPLE_RATE, tail)
+        while rec.is_ready(stream):
+            rec.decode_stream(stream)
+        text = rec.get_result(stream) or ''
+        stream = None
+        return text
+
+    try:
+        while RUNNING:
+            try:
+                data = conn.recv(65536)
+            except socket.timeout:
+                # 客户端长时间没有发数据（可能已退出），结束本次连接
+                break
+            if not data:
+                break
+            buf += data
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line.decode('utf-8'))
+                except Exception:
+                    send({'ok': False, 'error': 'bad json'})
+                    continue
+                cmd = msg.get('cmd')
+                if cmd == 'start':
+                    stream = new_stream()
+                    send({'ok': True})
+                elif cmd == 'audio':
+                    if stream is None:
+                        stream = new_stream()
+                    pcm = base64.b64decode(msg.get('pcm', ''))
+                    if len(pcm) % 2:
+                        pcm = pcm[:len(pcm) - 1]
+                    if pcm:
+                        samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768.0
+                        stream.accept_waveform(MODEL_SAMPLE_RATE, samples)
+                        while rec.is_ready(stream):
+                            rec.decode_stream(stream)
+                    text = rec.get_result(stream) or ''
+                    send({'ok': True, 'text': text})
+                elif cmd == 'stop':
+                    text = finish_stream()
+                    send({'ok': True, 'text': text})
+                    return
+                else:
+                    send({'ok': False, 'error': 'unknown cmd'})
+    except Exception as e:
+        log('处理连接异常：%r' % (e,))
+    finally:
+        stream = None
+
+
+def run_daemon():
+    global RUNNING
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    enabled, threads = load_conf()
+    if not enabled:
+        log('实时识别未启用（overlay_enabled=false），服务退出')
+        return 0
+    if not (os.path.exists(MODEL_FILE) and os.path.exists(TOKENS_FILE)):
+        log('流式模型文件缺失：%s' % MODEL_DIR)
+        return 1
+    old = read_pid(PID_FILE)
+    if old and old != os.getpid() and pid_alive(old):
+        log('已有实时识别服务在运行 pid=%d，退出' % old)
+        return 0
+    with open(PID_FILE, 'w') as f:
+        f.write(str(os.getpid()))
+
+    def on_term(signum, frame):
+        global RUNNING
+        RUNNING = False
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    try:
+        try:
+            import numpy as np
+            rec, load_s = load_model(threads)
+            log('流式模型加载完成（%.2fs，线程 %d）' % (load_s, threads))
+        except Exception as e:
+            log('流式模型加载失败：%r' % (e,))
+            return 1
+
+        try:
+            if os.path.exists(SOCKET_PATH):
+                os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCKET_PATH)
+        try:
+            os.chmod(SOCKET_PATH, 0o600)
+        except OSError:
+            pass
+        srv.listen(4)
+        srv.settimeout(0.5)
+        try:
+            while RUNNING:
+                try:
+                    conn, _addr = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    handle_client(conn, rec, np)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        finally:
+            try:
+                srv.close()
+            except Exception:
+                pass
+            try:
+                if os.path.exists(SOCKET_PATH):
+                    os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+    finally:
+        pid = read_pid(PID_FILE)
+        if pid == os.getpid():
+            try:
+                os.unlink(PID_FILE)
+            except Exception:
+                pass
+        log('实时识别服务退出')
+    return 0
+
+
+def stop_daemon():
+    pid = read_pid(PID_FILE)
+    if pid and pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        for _ in range(40):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.05)
+    try:
+        if read_pid(PID_FILE) == pid:
+            os.unlink(PID_FILE)
+    except Exception:
+        pass
+    try:
+        if os.path.exists(SOCKET_PATH):
+            os.unlink(SOCKET_PATH)
+    except OSError:
+        pass
+
+
+def start_daemon_bg():
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), '--run'],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception as e:
+        log('后台启动失败：%r' % (e,))
+
+
+def status():
+    enabled, _threads = load_conf()
+    if not enabled:
+        print('disabled')
+        return 0
+    pid = read_pid(PID_FILE)
+    if pid and pid_alive(pid):
+        if socket_ready():
+            print('running %d' % pid)
+        else:
+            print('loading %d' % pid)
+        return 0
+    print('stopped')
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == '--status':
+        return status()
+    if args and args[0] == '--stop':
+        stop_daemon()
+        print('stopped')
+        return 0
+    if args and args[0] == '--restart':
+        stop_daemon()
+        enabled, _t = load_conf()
+        if not enabled:
+            print('disabled')
+            return 0
+        start_daemon_bg()
+        print('started')
+        return 0
+    return run_daemon()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
