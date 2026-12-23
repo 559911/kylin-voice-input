@@ -1,0 +1,226 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""离线语音输入：屏幕底部的实时字幕浮窗。
+
+由 voice-input 通过 stdin 发送 JSON 行控制：
+  {"state":"listening","text":"","hint":"..."}
+  {"state":"partial","text":"还没定稿的字","hint":"..."}
+  {"state":"finalizing","text":"...","hint":"正在定稿…"}
+  {"state":"final","text":"定稿后的白字"}
+  {"state":"error","text":"提示文字"}
+窗口不抢焦点、不进任务栏、鼠标点击穿透；stdin 关闭后自动退出。
+"""
+
+import json
+import sys
+import threading
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gtk, Gdk, GLib, Pango  # noqa: E402
+
+try:
+    import cairo
+except Exception:
+    cairo = None
+
+WIDTH = 880
+
+CSS = b"""
+* { font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", sans-serif; }
+.overlay-box {
+    background-color: #20242c;
+    border: 1px solid #3a4150;
+    border-radius: 14px;
+    padding: 13px 22px 16px 22px;
+}
+.dot { color: #ff5f57; font-size: 11pt; }
+.dot-done { color: #34c759; font-size: 11pt; }
+.hint { color: #aab2c0; font-size: 10pt; }
+.t-idle { color: #8d95a3; font-size: 15pt; }
+.t-partial { color: #b7bfcc; font-size: 15pt; }
+.t-finalizing { color: #d7dce5; font-size: 15pt; }
+.t-final { color: #ffffff; font-size: 15pt; font-weight: 700; }
+.t-error { color: #ff9b93; font-size: 14pt; }
+"""
+
+
+class Overlay:
+    def __init__(self):
+        self.quit_timer = None
+        self.final_sent = False
+        self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_skip_taskbar_hint(True)
+        self.win.set_skip_pager_hint(True)
+        self.win.set_accept_focus(False)
+        self.win.set_focus_on_map(False)
+        self.win.set_keep_above(True)
+        try:
+            self.win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+        except Exception:
+            pass
+        self.win.set_title('离线语音输入字幕')
+        self.win.set_default_size(WIDTH, 86)
+        screen = self.win.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.win.set_visual(visual)
+            self.win.set_app_paintable(True)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        box.get_style_context().add_class('overlay-box')
+        self.win.add(box)
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.dot = Gtk.Label(label='●')
+        self.dot.get_style_context().add_class('dot')
+        self.lbl_hint = Gtk.Label(label='正在听…', xalign=0)
+        self.lbl_hint.get_style_context().add_class('hint')
+        head.pack_start(self.dot, False, False, 0)
+        head.pack_start(self.lbl_hint, True, True, 0)
+        box.pack_start(head, False, False, 0)
+
+        self.lbl_text = Gtk.Label(xalign=0)
+        self.lbl_text.set_line_wrap(True)
+        self.lbl_text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.lbl_text.set_max_width_chars(52)
+        self.lbl_text.set_ellipsize(Pango.EllipsizeMode.NONE)
+        self.lbl_text.get_style_context().add_class('t-idle')
+        box.pack_start(self.lbl_text, False, False, 0)
+
+        self.win.connect('size-allocate', self.reposition)
+        self.win.connect('realize', self.make_click_through)
+        self.win.show_all()
+        self.win.resize(WIDTH, 1)
+        self.reposition()
+
+    def make_click_through(self, *args):
+        if cairo is None:
+            return
+        try:
+            gw = self.win.get_window()
+            if gw is not None:
+                gw.input_shape_combine_region(cairo.Region(), 0, 0)
+        except Exception:
+            pass
+
+    def reposition(self, *args):
+        try:
+            display = Gdk.Display.get_default()
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+            wa = monitor.get_workarea()
+            alloc = self.win.get_allocation()
+            w, h = alloc.width, alloc.height
+            x = wa.x + max(0, (wa.width - w) // 2)
+            y = wa.y + wa.height - h - 68
+            self.win.move(x, y)
+        except Exception:
+            pass
+
+    def _set_text_class(self, cls):
+        ctx = self.lbl_text.get_style_context()
+        for c in ('t-idle', 't-partial', 't-finalizing', 't-final', 't-error'):
+            ctx.remove_class(c)
+        if cls:
+            ctx.add_class(cls)
+
+    def _resize(self):
+        try:
+            self.win.resize(WIDTH, 1)
+            self.win.queue_resize()
+        except Exception:
+            pass
+
+    def _schedule_quit(self, ms):
+        if self.quit_timer is not None:
+            try:
+                GLib.source_remove(self.quit_timer)
+            except Exception:
+                pass
+        self.quit_timer = GLib.timeout_add(ms, self._quit_now)
+
+    def _quit_now(self):
+        self.quit_timer = None
+        Gtk.main_quit()
+        return False
+
+    def apply(self, j):
+        state = j.get('state', 'partial')
+        text = j.get('text') or ''
+        hint = j.get('hint')
+        if hint is not None:
+            self.lbl_hint.set_text(hint)
+        if state == 'listening':
+            self._set_text_class('t-idle')
+            self.lbl_text.set_text(text)
+            self.dot.get_style_context().remove_class('dot-done')
+            self.dot.get_style_context().add_class('dot')
+        elif state == 'partial':
+            self._set_text_class('t-partial')
+            self.lbl_text.set_text((text + '…') if text else '')
+        elif state == 'finalizing':
+            self._set_text_class('t-finalizing')
+            self.lbl_text.set_text(text if text else '正在定稿…')
+        elif state == 'final':
+            self._set_text_class('t-final')
+            self.lbl_text.set_text(text)
+            self.lbl_hint.set_text(hint if hint is not None else '已定稿')
+            try:
+                self.dot.get_style_context().remove_class('dot')
+                self.dot.get_style_context().add_class('dot-done')
+            except Exception:
+                pass
+            self.final_sent = True
+            self._schedule_quit(1400)
+        elif state == 'error':
+            self._set_text_class('t-error')
+            self.lbl_text.set_text(text)
+            self.final_sent = True
+            self._schedule_quit(1600)
+        self._resize()
+
+    def _apply_idle(self, j):
+        try:
+            self.apply(j)
+        except Exception:
+            pass
+        return False
+
+    def _on_eof(self):
+        if self.final_sent:
+            # 保持定稿白字约 1.4 秒后退出；定时器已在 final/error 时启动
+            return False
+        Gtk.main_quit()
+        return False
+
+    def read_stdin(self):
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                j = json.loads(line)
+            except Exception:
+                continue
+            GLib.idle_add(self._apply_idle, j)
+        GLib.idle_add(self._on_eof)
+
+
+def main():
+    ov = Overlay()
+    t = threading.Thread(target=ov.read_stdin, daemon=True)
+    t.start()
+    Gtk.main()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
